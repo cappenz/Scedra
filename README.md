@@ -57,5 +57,3 @@ The app asks when a feature needs permission.
 1. Open `Scedra.xcodeproj` in Xcode.
 2. Choose an iPhone simulator or a signed device.
 3. Run.
-
-Do not commit secrets, `.env` files, signing certificates, or local Xcode user data.
