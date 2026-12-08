@@ -59,3 +59,23 @@ The app asks when a feature needs permission.
 3. Run.
 
 Do not commit secrets, `.env` files, signing certificates, or local Xcode user data.
+
+## Testing
+
+Assignment testing entry point: **[TESTING.md](TESTING.md)** (categories, examples, results, known failures, coverage links).
+
+| Metric | Baseline | Latest |
+|---|---|---|
+| Tests executed | 477 | **511** |
+| Passed | 467 | **502** |
+| Failed (unique) | 7 | **6** (documented known issues) |
+| Skipped | 3 | **3** |
+| `Scedra.app` coverage | 45.19% | **56.27%** (+11.08 pp, +3 100 lines) |
+
+Reports and narrative live under [`docs/testing/`](docs/testing/):
+
+- [SUMMARY.md](docs/testing/SUMMARY.md) — full run write-up
+- [KNOWN_ISSUES.md](docs/testing/KNOWN_ISSUES.md) — six remaining failures
+- [coverage-full.txt](docs/testing/coverage-full.txt) / [coverage-scedra-app-by-file.txt](docs/testing/coverage-scedra-app-by-file.txt) — Xcode coverage
+
+Pull request with this deliverable: https://github.com/cappenz/Scedra/pull/3
