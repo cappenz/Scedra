@@ -1,7 +1,5 @@
 # Testing
 
-School assignment summary (categories, results, coverage, known failures):
+See **[docs/testing/TESTING.md](docs/testing/TESTING.md)** for suite overview, examples, coverage, and known issues.
 
-**→ [docs/testing/TESTING.md](docs/testing/TESTING.md)**
-
-Pull request: https://github.com/cappenz/Scedra/pull/3
+PR: https://github.com/cappenz/Scedra/pull/3

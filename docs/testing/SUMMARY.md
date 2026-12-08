@@ -65,7 +65,7 @@ xcodebuild test \
 
 Raw artifacts also live under `/tmp/scedra-coverage2/` on this machine.
 
-## Assignment categories (all represented by passing tests)
+## Testing categories (all represented by passing tests)
 
 A single test may count for more than one category. Every category below has at least one **passing** example from this run.
 

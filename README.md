@@ -62,22 +62,16 @@ Do not commit secrets, `.env` files, signing certificates, or local Xcode user d
 
 ## Testing
 
-School assignment summary: **[docs/testing/TESTING.md](docs/testing/TESTING.md)**  
-(categories with code examples, before/after results, subsystem coverage, known failures, submission links)
+Overview, examples, and coverage notes: **[docs/testing/TESTING.md](docs/testing/TESTING.md)**
 
 | Metric | Baseline | Latest |
 |---|---|---|
 | Tests executed | 477 | **511** |
 | Passed | 467 | **502** |
-| Failed (unique) | 7 | **6** (documented known issues) |
+| Failed (unique) | 7 | **6** ([known issues](docs/testing/KNOWN_ISSUES.md)) |
 | Skipped | 3 | **3** |
 | `Scedra.app` coverage | 45.19% | **56.27%** (+11.08 pp, +3 100 lines) |
 
-More reports under [`docs/testing/`](docs/testing/):
+Also under [`docs/testing/`](docs/testing/): [SUMMARY.md](docs/testing/SUMMARY.md), [KNOWN_ISSUES.md](docs/testing/KNOWN_ISSUES.md), [coverage-full.txt](docs/testing/coverage-full.txt), [coverage-scedra-app-by-file.txt](docs/testing/coverage-scedra-app-by-file.txt).
 
-- [TESTING.md](docs/testing/TESTING.md) — assignment write-up
-- [SUMMARY.md](docs/testing/SUMMARY.md) — full run details
-- [KNOWN_ISSUES.md](docs/testing/KNOWN_ISSUES.md) — six remaining failures
-- [coverage-full.txt](docs/testing/coverage-full.txt) / [coverage-scedra-app-by-file.txt](docs/testing/coverage-scedra-app-by-file.txt) — Xcode coverage
-
-Pull request: https://github.com/cappenz/Scedra/pull/3
+PR: https://github.com/cappenz/Scedra/pull/3
