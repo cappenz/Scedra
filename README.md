@@ -62,7 +62,8 @@ Do not commit secrets, `.env` files, signing certificates, or local Xcode user d
 
 ## Testing
 
-Assignment testing entry point: **[TESTING.md](TESTING.md)** (categories, examples, results, known failures, coverage links).
+School assignment summary: **[docs/testing/TESTING.md](docs/testing/TESTING.md)**  
+(categories with code examples, before/after results, subsystem coverage, known failures, submission links)
 
 | Metric | Baseline | Latest |
 |---|---|---|
@@ -72,10 +73,11 @@ Assignment testing entry point: **[TESTING.md](TESTING.md)** (categories, exampl
 | Skipped | 3 | **3** |
 | `Scedra.app` coverage | 45.19% | **56.27%** (+11.08 pp, +3 100 lines) |
 
-Reports and narrative live under [`docs/testing/`](docs/testing/):
+More reports under [`docs/testing/`](docs/testing/):
 
-- [SUMMARY.md](docs/testing/SUMMARY.md) — full run write-up
+- [TESTING.md](docs/testing/TESTING.md) — assignment write-up
+- [SUMMARY.md](docs/testing/SUMMARY.md) — full run details
 - [KNOWN_ISSUES.md](docs/testing/KNOWN_ISSUES.md) — six remaining failures
 - [coverage-full.txt](docs/testing/coverage-full.txt) / [coverage-scedra-app-by-file.txt](docs/testing/coverage-scedra-app-by-file.txt) — Xcode coverage
 
-Pull request with this deliverable: https://github.com/cappenz/Scedra/pull/3
+Pull request: https://github.com/cappenz/Scedra/pull/3
