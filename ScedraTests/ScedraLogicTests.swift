@@ -18,6 +18,109 @@ final class ScedraLogicTests: XCTestCase {
         )
     }
 
+    func testConfirmDoesNotSaveAStaleOrMissingRoute() {
+        let estimate = TravelEstimator.estimate(
+            minutes: 12,
+            mode: .drive,
+            start: Date(),
+            bufferMinutes: 5
+        )
+        XCTAssertEqual(
+            ConfirmTravelGate.choose(
+                needsTravel: false,
+                allowMissing: false,
+                estimate: nil,
+                estimateMatches: false,
+                failure: nil,
+                stillWorking: false,
+                timedOut: false
+            ),
+            .proceedWithout
+        )
+        XCTAssertEqual(
+            ConfirmTravelGate.choose(
+                needsTravel: true,
+                allowMissing: true,
+                estimate: nil,
+                estimateMatches: false,
+                failure: "Maps didn’t return a drive time — nothing added",
+                stillWorking: false,
+                timedOut: true
+            ),
+            .proceedWithout
+        )
+        if case .proceed(let saved) = ConfirmTravelGate.choose(
+            needsTravel: true,
+            allowMissing: false,
+            estimate: estimate,
+            estimateMatches: true,
+            failure: nil,
+            stillWorking: false,
+            timedOut: false
+        ) {
+            XCTAssertEqual(saved.minutes, 12)
+        } else {
+            XCTFail("A matching Maps estimate should be saved")
+        }
+        XCTAssertNil(
+            ConfirmTravelGate.choose(
+                needsTravel: true,
+                allowMissing: false,
+                estimate: nil,
+                estimateMatches: false,
+                failure: nil,
+                stillWorking: true,
+                timedOut: false
+            )
+        )
+        guard case .ask = ConfirmTravelGate.choose(
+            needsTravel: true,
+            allowMissing: false,
+            estimate: estimate,
+            estimateMatches: false,
+            failure: "Maps didn’t return a drive time — nothing added",
+            stillWorking: false,
+            timedOut: false
+        ) else {
+            return XCTFail("A route for different details must not be saved")
+        }
+        guard case .ask = ConfirmTravelGate.choose(
+            needsTravel: true,
+            allowMissing: false,
+            estimate: nil,
+            estimateMatches: false,
+            failure: nil,
+            stillWorking: true,
+            timedOut: true
+        ) else {
+            return XCTFail("A timed-out route must ask instead of saving")
+        }
+        XCTAssertEqual(
+            AnalyticsManager.schedulingCategory(
+                for: CalendarStoreError.travelBlocksFailed(savedID: "event-1")
+            ),
+            "travel_blocks"
+        )
+    }
+
+    func testConfirmWaitsOnlyForTheBlocksItWillSave() {
+        XCTAssertEqual(
+            ConfirmSchedule.steps(travelRequested: false, routeReady: false, driveBlockCount: 0),
+            [.appointment, .refresh]
+        )
+        XCTAssertEqual(
+            ConfirmSchedule.steps(travelRequested: true, routeReady: true, driveBlockCount: 1),
+            [.appointment, .driveBlocks(1), .refresh]
+        )
+        XCTAssertEqual(
+            ConfirmSchedule.steps(travelRequested: true, routeReady: false, driveBlockCount: 2),
+            [.route, .appointment, .driveBlocks(2), .refresh]
+        )
+        let fresh = ConfirmSchedule.steps(travelRequested: true, routeReady: false, driveBlockCount: 1)
+        XCTAssertFalse(fresh.contains(.dayReconcile))
+        XCTAssertEqual(fresh.first, .route)
+    }
+
     func testMissingDateAndTimeBlocksSave() {
         let drafts = EventExtractor.drafts(from: "dentist at McDonald's")
         XCTAssertEqual(drafts.count, 1)
@@ -212,8 +315,9 @@ final class ScedraLogicTests: XCTestCase {
         )
         XCTAssertEqual(TravelEstimator.loadingMessage, String(localized: "Asking Maps for drive time…"))
         XCTAssertEqual(TravelEstimator.noOriginMessage, String(localized: "Set Home in Settings for drive time"))
-        XCTAssertEqual(TravelEstimator.noPinMessage, String(localized: "Couldn’t pin this place"))
-        XCTAssertEqual(TravelEstimator.noRouteMessage, String(localized: "No drive time from Maps"))
+        XCTAssertEqual(TravelEstimator.noLocationMessage, String(localized: "No location — no drive time added"))
+        XCTAssertEqual(TravelEstimator.noPinMessage, String(localized: "Couldn’t find that place — no drive time added"))
+        XCTAssertEqual(TravelEstimator.noRouteMessage, String(localized: "Maps didn’t return a drive time — nothing added"))
     }
 
     func testScreenshotBarnAppointmentPadsCalendarAndLeadsNotesWithOfficialTime() {
@@ -463,17 +567,15 @@ final class ScedraLogicTests: XCTestCase {
     }
 
     func testQualifiedPlaceSplitsNamedArea() {
-        let menlo = PlaceResolver.placeAreaSplits(from: "mcdonalds menlo park")
-        XCTAssertEqual(menlo.first?.place.lowercased(), "mcdonalds")
-        XCTAssertEqual(menlo.first?.area.lowercased(), "menlo park")
+        XCTAssertTrue(
+            PlaceResolver.placeAreaSplits(from: "mcdonalds menlo park").isEmpty,
+            "no chain list — a town after a name is still just the typed phrase"
+        )
+        XCTAssertTrue(PlaceResolver.placeAreaSplits(from: "starbucks palo alto").isEmpty)
 
         let preposition = PlaceResolver.placeAreaSplits(from: "mcdonalds in menlo park")
         XCTAssertEqual(preposition.first?.place.lowercased(), "mcdonalds")
         XCTAssertEqual(preposition.first?.area.lowercased(), "menlo park")
-
-        let starbucks = PlaceResolver.placeAreaSplits(from: "starbucks palo alto")
-        XCTAssertEqual(starbucks.first?.place.lowercased(), "starbucks")
-        XCTAssertEqual(starbucks.first?.area.lowercased(), "palo alto")
     }
 
     func testQualifiedAreaPicksPlaceNearNamedLocationNotUser() {
@@ -494,7 +596,10 @@ final class ScedraLogicTests: XCTestCase {
         XCTAssertTrue(drafts[0].hasTime)
         XCTAssertTrue(drafts[0].location.localizedCaseInsensitiveContains("mcdonalds"))
         XCTAssertTrue(drafts[0].location.localizedCaseInsensitiveContains("menlo"))
-        XCTAssertFalse(PlaceResolver.placeAreaSplits(from: drafts[0].location).isEmpty)
+        XCTAssertTrue(
+            PlaceResolver.placeAreaSplits(from: drafts[0].location).isEmpty,
+            "location finding does not invent an area from a chain list"
+        )
         XCTAssertTrue(TodayWindow.contains(start: drafts[0].start, end: drafts[0].end))
     }
 
@@ -974,6 +1079,33 @@ final class ScedraLogicTests: XCTestCase {
         XCTAssertTrue(PlaceResolver.isDistinctiveVenue("westwind community barn"))
         XCTAssertFalse(PlaceResolver.isDistinctiveVenue("mcdonalds"), "a bare chain name is not a distinctive venue")
         XCTAssertFalse(PlaceResolver.isDistinctiveVenue("mcdonalds menlo park"))
+        XCTAssertTrue(PlaceResolver.isDistinctiveVenue("boba guys"))
+        XCTAssertTrue(PlaceResolver.isDistinctiveVenue("sidewalk juice"))
+        XCTAssertFalse(PlaceMemory.isGenericPOI("boba guys"))
+        XCTAssertFalse(PlaceMemory.isGenericPOI("sidewalk juice"))
+        XCTAssertGreaterThanOrEqual(
+            PlaceResolver.distinctiveMatchScore(query: "boba guys", name: "Boba Guys"),
+            PlaceResolver.distinctiveMatchMinimum
+        )
+        XCTAssertGreaterThanOrEqual(
+            PlaceResolver.distinctiveMatchScore(query: "boba guys", name: "BobaGuys", address: "University Ave"),
+            PlaceResolver.distinctiveMatchMinimum
+        )
+        XCTAssertGreaterThanOrEqual(
+            PlaceResolver.distinctiveMatchScore(query: "sidewalk juice", name: "Sidewalk Juice Palo Alto"),
+            PlaceResolver.distinctiveMatchMinimum
+        )
+        XCTAssertLessThan(
+            PlaceResolver.distinctiveMatchScore(query: "sidewalk juice", name: "Jamba Juice"),
+            PlaceResolver.distinctiveMatchMinimum,
+            "a generic juice shop must not steal Sidewalk Juice"
+        )
+        XCTAssertTrue(PlaceResolver.lookupQueries(for: "boba guys").contains("bobaguys"))
+
+        let bobaDraft = EventExtractor.drafts(from: "boba guys at 3")[0]
+        XCTAssertTrue(bobaDraft.location.localizedCaseInsensitiveContains("boba"), bobaDraft.location)
+        let juiceDraft = EventExtractor.drafts(from: "sidewalk juice at 11")[0]
+        XCTAssertTrue(juiceDraft.location.localizedCaseInsensitiveContains("sidewalk juice"), juiceDraft.location)
     }
 
     func testVenueNameSurvivesExtractionWithDateAndTime() {
@@ -1011,18 +1143,19 @@ final class ScedraLogicTests: XCTestCase {
 
     func testBrandPlusAreaStillPinsToNamedArea() {
         let plan = PlaceResolver.searchPlan(for: "mcdonalds menlo park")
-        XCTAssertTrue(plan.prefersNamedArea, "brand + area must never fall back to the user or home pin")
-        XCTAssertEqual(plan.areaCandidates.first?.area.lowercased(), "menlo park")
+        XCTAssertFalse(plan.prefersNamedArea, "no chain list — search the whole phrase near her")
+        XCTAssertTrue(plan.areaCandidates.isEmpty)
 
         let preposition = PlaceResolver.searchPlan(for: "mcdonalds in menlo park")
         XCTAssertTrue(preposition.prefersNamedArea)
+        XCTAssertEqual(preposition.areaCandidates.first?.area.lowercased(), "menlo park")
 
         let bare = PlaceResolver.searchPlan(for: "mcdonalds")
-        XCTAssertFalse(bare.prefersNamedArea, "a bare chain name does not pin to a named area")
+        XCTAssertFalse(bare.prefersNamedArea)
         XCTAssertEqual(
             bare.originPolicy(homeAddressIsSet: true),
             .home,
-            "generic mcdonalds prefers Home when Home is set"
+            "Home is the only built-in address"
         )
         XCTAssertTrue(bare.areaCandidates.isEmpty)
     }
@@ -1044,8 +1177,13 @@ final class ScedraLogicTests: XCTestCase {
         )
         XCTAssertEqual(
             PlaceResolver.originPolicy(for: "mcdonalds menlo park", homeAddressIsSet: true),
+            .home,
+            "without in/near the phrase is searched from Home, not a built-in town"
+        )
+        XCTAssertEqual(
+            PlaceResolver.originPolicy(for: "mcdonalds in menlo park", homeAddressIsSet: true),
             .namedArea,
-            "a named area still wins over Home"
+            "an explicit area still wins over Home"
         )
         XCTAssertEqual(
             PlaceResolver.searchPlan(for: "mcdonalds").originPolicy(homeAddressIsSet: true),
@@ -1457,6 +1595,10 @@ final class ScedraLogicTests: XCTestCase {
             15,
             "900 seconds is 15 minutes — divide by 60 once"
         )
+        XCTAssertNil(
+            TravelEstimator.minutesFromExpectedTravelTime(10 * 3600),
+            "a 10-hour Maps result is a wrong pin, not a Drive to overlay"
+        )
     }
 
     func testDisplayedDriveMinutesExcludeBufferAndAppointment() {
@@ -1498,7 +1640,7 @@ final class ScedraLogicTests: XCTestCase {
 
         let none = TravelEstimator.calendarBlock(start: draft.start, end: draft.end, travel: nil)
         XCTAssertEqual(none.end.timeIntervalSince(none.start), TimeInterval(draft.durationMinutes * 60))
-        XCTAssertEqual(TravelEstimator.noRouteMessage, String(localized: "No drive time from Maps"))
+        XCTAssertEqual(TravelEstimator.noRouteMessage, String(localized: "Maps didn’t return a drive time — nothing added"))
     }
 
     func testPreferredOriginUsesCurrentPinWhenSearchFromIsCurrent() {

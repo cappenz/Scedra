@@ -1,0 +1,27 @@
+/tmp/scedra-coverage2/DerivedData/Build/Products/Debug-iphonesimulator/Scedra.app/PlugIns/ScedraTests.xctest/ScedraTests:
+ID Name                                                                            # Functions Coverage           
+-- ------------------------------------------------------------------------------- ----------- ------------------ 
+0  /Users/chaappe/dev/Scedra/ScedraTests/ScedraOnboardingTests.swift               154         99.04% (414/418)   
+1  /Users/chaappe/dev/Scedra/ScedraTests/ScedraPlaceNetworkTests.swift             27          89.39% (59/66)     
+2  /Users/chaappe/dev/Scedra/ScedraTests/ScedraPlaceTests.swift                    369         94.34% (1101/1167) 
+3  /Users/chaappe/dev/Scedra/ScedraTests/ScedraCaptureTests.swift                  445         92.40% (1373/1486) 
+4  /Users/chaappe/dev/Scedra/ScedraTests/ScedraChatScreenshotTests.swift           142         79.30% (203/256)   
+5  /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageHostingTests.swift          34          97.22% (140/144)   
+6  /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageAnalyticsSurfaceTests.swift 42          100.00% (147/147)  
+7  /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageLabelsThemeTests.swift      74          99.62% (262/263)   
+8  /Users/chaappe/dev/Scedra/ScedraTests/ScedraDriveChainStoreTests.swift          105         90.21% (378/419)   
+9  /Users/chaappe/dev/Scedra/ScedraTests/ScedraMapProbe.swift                      55          1.12% (3/269)      
+10 /Users/chaappe/dev/Scedra/ScedraTests/ScedraTimelineTests.swift                 465         97.29% (1076/1106) 
+11 /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageCalendarStoreTests.swift    58          87.10% (216/248)   
+12 /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageDriveLeaveTests.swift       78          100.00% (258/258)  
+13 /Users/chaappe/dev/Scedra/ScedraTests/ZZTimelineSnapshotTemp.swift              7           93.62% (44/47)     
+14 /Users/chaappe/dev/Scedra/ScedraTests/ScedraAnalyticsTests.swift                194         90.31% (587/650)   
+15 /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageBackfillTests.swift         35          99.58% (237/238)   
+16 /Users/chaappe/dev/Scedra/ScedraTests/ScedraTaskTests.swift                     564         96.40% (1688/1751) 
+17 /Users/chaappe/dev/Scedra/ScedraTests/ScedraLogicTests.swift                    1419        94.61% (3631/3838) 
+18 /Users/chaappe/dev/Scedra/ScedraTests/ScedraCoverageTasksMemoryTests.swift      57          99.47% (188/189)   
+19 /Users/chaappe/dev/Scedra/ScedraTests/ScedraDriveTimeTests.swift                809         97.68% (2817/2884) 
+20 /Users/chaappe/dev/Scedra/ScedraTests/ScedraPhotoTimeTests.swift                121         87.41% (236/270)   
+21 /Users/chaappe/dev/Scedra/ScedraTests/ScedraHomeGapTests.swift                  459         97.67% (1552/1589) 
+
+
