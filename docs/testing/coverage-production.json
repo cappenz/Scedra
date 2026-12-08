@@ -1,0 +1,399 @@
+{
+  "Scedra.app": {
+    "lineCoverage": 0.5626809651474531,
+    "coveredLines": 15741,
+    "executableLines": 27975,
+    "files": [
+      {
+        "name": "OnboardingChecklistView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OnboardingChecklistView.swift",
+        "lineCoverage": 0,
+        "coveredLines": 0,
+        "executableLines": 281
+      },
+      {
+        "name": "EventExtractor.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/EventExtractor.swift",
+        "lineCoverage": 0.9451052150045746,
+        "coveredLines": 1033,
+        "executableLines": 1093
+      },
+      {
+        "name": "CalendarTravelBackfill.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/CalendarTravelBackfill.swift",
+        "lineCoverage": 0.5955223880597015,
+        "coveredLines": 399,
+        "executableLines": 670
+      },
+      {
+        "name": "OnboardingStore.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OnboardingStore.swift",
+        "lineCoverage": 0.9557522123893806,
+        "coveredLines": 216,
+        "executableLines": 226
+      },
+      {
+        "name": "OnboardingSettingsEntry.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OnboardingSettingsEntry.swift",
+        "lineCoverage": 0.9090909090909091,
+        "coveredLines": 40,
+        "executableLines": 44
+      },
+      {
+        "name": "HomeGapLogic.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/HomeGapLogic.swift",
+        "lineCoverage": 0.9410977242302544,
+        "coveredLines": 703,
+        "executableLines": 747
+      },
+      {
+        "name": "ScedraTask.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/ScedraTask.swift",
+        "lineCoverage": 0.8958333333333334,
+        "coveredLines": 129,
+        "executableLines": 144
+      },
+      {
+        "name": "PlaceMemory.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/PlaceMemory.swift",
+        "lineCoverage": 0.9772727272727273,
+        "coveredLines": 129,
+        "executableLines": 132
+      },
+      {
+        "name": "AnalyticsConsentView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/AnalyticsConsentView.swift",
+        "lineCoverage": 0.6464285714285715,
+        "coveredLines": 181,
+        "executableLines": 280
+      },
+      {
+        "name": "Theme.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Theme.swift",
+        "lineCoverage": 0.8644859813084113,
+        "coveredLines": 185,
+        "executableLines": 214
+      },
+      {
+        "name": "PlaceSearch.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/PlaceSearch.swift",
+        "lineCoverage": 0.8389261744966443,
+        "coveredLines": 375,
+        "executableLines": 447
+      },
+      {
+        "name": "DayTimelineView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/DayTimelineView.swift",
+        "lineCoverage": 0.6418166238217652,
+        "coveredLines": 749,
+        "executableLines": 1167
+      },
+      {
+        "name": "DriveChainDemo.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/DriveChainDemo.swift",
+        "lineCoverage": 0,
+        "coveredLines": 0,
+        "executableLines": 189
+      },
+      {
+        "name": "HomeGapViews.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/HomeGapViews.swift",
+        "lineCoverage": 0.28815977175463625,
+        "coveredLines": 202,
+        "executableLines": 701
+      },
+      {
+        "name": "TravelEstimator.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/TravelEstimator.swift",
+        "lineCoverage": 0.6122137404580152,
+        "coveredLines": 401,
+        "executableLines": 655
+      },
+      {
+        "name": "TaskOverlap.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskOverlap.swift",
+        "lineCoverage": 1,
+        "coveredLines": 41,
+        "executableLines": 41
+      },
+      {
+        "name": "NearbyTransit.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/NearbyTransit.swift",
+        "lineCoverage": 0.18478260869565216,
+        "coveredLines": 17,
+        "executableLines": 92
+      },
+      {
+        "name": "TaskAvailability.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskAvailability.swift",
+        "lineCoverage": 0.9842931937172775,
+        "coveredLines": 188,
+        "executableLines": 191
+      },
+      {
+        "name": "CalendarCardParser.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/CalendarCardParser.swift",
+        "lineCoverage": 0.8730366492146597,
+        "coveredLines": 1334,
+        "executableLines": 1528
+      },
+      {
+        "name": "DriveChainLogic.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/DriveChainLogic.swift",
+        "lineCoverage": 0.9636048526863085,
+        "coveredLines": 556,
+        "executableLines": 577
+      },
+      {
+        "name": "TaskCalendarWriter.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskCalendarWriter.swift",
+        "lineCoverage": 0.96,
+        "coveredLines": 24,
+        "executableLines": 25
+      },
+      {
+        "name": "OnboardingCoach.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OnboardingCoach.swift",
+        "lineCoverage": 0.43884892086330934,
+        "coveredLines": 61,
+        "executableLines": 139
+      },
+      {
+        "name": "CalendarTabView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/CalendarTabView.swift",
+        "lineCoverage": 0.046383647798742135,
+        "coveredLines": 118,
+        "executableLines": 2544
+      },
+      {
+        "name": "TaskPlaceLookup.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskPlaceLookup.swift",
+        "lineCoverage": 0.865979381443299,
+        "coveredLines": 84,
+        "executableLines": 97
+      },
+      {
+        "name": "HomeGapNotifier.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/HomeGapNotifier.swift",
+        "lineCoverage": 0.3364485981308411,
+        "coveredLines": 36,
+        "executableLines": 107
+      },
+      {
+        "name": "MapsHandoff.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/MapsHandoff.swift",
+        "lineCoverage": 0.46,
+        "coveredLines": 23,
+        "executableLines": 50
+      },
+      {
+        "name": "ScedraApp.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/ScedraApp.swift",
+        "lineCoverage": 1,
+        "coveredLines": 17,
+        "executableLines": 17
+      },
+      {
+        "name": "OriginalTextStore.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OriginalTextStore.swift",
+        "lineCoverage": 0.9746835443037974,
+        "coveredLines": 154,
+        "executableLines": 158
+      },
+      {
+        "name": "PlaceResolver.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/PlaceResolver.swift",
+        "lineCoverage": 0.6663524976437323,
+        "coveredLines": 707,
+        "executableLines": 1061
+      },
+      {
+        "name": "SettingsView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/SettingsView.swift",
+        "lineCoverage": 0.8558558558558559,
+        "coveredLines": 855,
+        "executableLines": 999
+      },
+      {
+        "name": "PhotoTextRecognizer.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/PhotoTextRecognizer.swift",
+        "lineCoverage": 0.8063492063492064,
+        "coveredLines": 254,
+        "executableLines": 315
+      },
+      {
+        "name": "LeaveToNavigate.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/LeaveToNavigate.swift",
+        "lineCoverage": 0.44285714285714284,
+        "coveredLines": 155,
+        "executableLines": 350
+      },
+      {
+        "name": "CalendarStore.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/CalendarStore.swift",
+        "lineCoverage": 0.6228230980751605,
+        "coveredLines": 1359,
+        "executableLines": 2182
+      },
+      {
+        "name": "AnalyticsManager.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/AnalyticsManager.swift",
+        "lineCoverage": 0.9665809768637532,
+        "coveredLines": 376,
+        "executableLines": 389
+      },
+      {
+        "name": "TaskStore.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskStore.swift",
+        "lineCoverage": 0.8726851851851852,
+        "coveredLines": 377,
+        "executableLines": 432
+      },
+      {
+        "name": "SpeechCapturePolicy.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/SpeechCapturePolicy.swift",
+        "lineCoverage": 0.875,
+        "coveredLines": 140,
+        "executableLines": 160
+      },
+      {
+        "name": "ConflictLogic.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/ConflictLogic.swift",
+        "lineCoverage": 0.8723404255319149,
+        "coveredLines": 41,
+        "executableLines": 47
+      },
+      {
+        "name": "DraftEvent.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/DraftEvent.swift",
+        "lineCoverage": 0.9090909090909091,
+        "coveredLines": 290,
+        "executableLines": 319
+      },
+      {
+        "name": "TasksTabView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TasksTabView.swift",
+        "lineCoverage": 0.553012048192771,
+        "coveredLines": 459,
+        "executableLines": 830
+      },
+      {
+        "name": "TaskEditorView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskEditorView.swift",
+        "lineCoverage": 0.5069161920260374,
+        "coveredLines": 623,
+        "executableLines": 1229
+      },
+      {
+        "name": "UserProfile.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/UserProfile.swift",
+        "lineCoverage": 0.8415841584158416,
+        "coveredLines": 85,
+        "executableLines": 101
+      },
+      {
+        "name": "TaskAutoScheduler.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/Tasks/TaskAutoScheduler.swift",
+        "lineCoverage": 0.9333333333333333,
+        "coveredLines": 238,
+        "executableLines": 255
+      },
+      {
+        "name": "ScedraLocale.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/ScedraLocale.swift",
+        "lineCoverage": 0.8518518518518519,
+        "coveredLines": 46,
+        "executableLines": 54
+      },
+      {
+        "name": "HomeGapRouter.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/HomeGapRouter.swift",
+        "lineCoverage": 0,
+        "coveredLines": 0,
+        "executableLines": 209
+      },
+      {
+        "name": "OnboardingProgress.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OnboardingProgress.swift",
+        "lineCoverage": 0.9705882352941176,
+        "coveredLines": 33,
+        "executableLines": 34
+      },
+      {
+        "name": "TimelineAccuracyDemo.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/TimelineAccuracyDemo.swift",
+        "lineCoverage": 0,
+        "coveredLines": 0,
+        "executableLines": 43
+      },
+      {
+        "name": "OriginalImageStore.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OriginalImageStore.swift",
+        "lineCoverage": 0.8450704225352113,
+        "coveredLines": 120,
+        "executableLines": 142
+      },
+      {
+        "name": "LocationProvider.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/LocationProvider.swift",
+        "lineCoverage": 0.6226415094339622,
+        "coveredLines": 132,
+        "executableLines": 212
+      },
+      {
+        "name": "ContentView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/ContentView.swift",
+        "lineCoverage": 0.5139420448332422,
+        "coveredLines": 940,
+        "executableLines": 1829
+      },
+      {
+        "name": "ReviewView.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/ReviewView.swift",
+        "lineCoverage": 0.013551215623754484,
+        "coveredLines": 34,
+        "executableLines": 2509
+      },
+      {
+        "name": "OnboardingWelcome.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/OnboardingWelcome.swift",
+        "lineCoverage": 0,
+        "coveredLines": 0,
+        "executableLines": 124
+      },
+      {
+        "name": "ProfileDetails.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/ProfileDetails.swift",
+        "lineCoverage": 0.9541984732824428,
+        "coveredLines": 125,
+        "executableLines": 131
+      },
+      {
+        "name": "DayTimelineLayout.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/DayTimelineLayout.swift",
+        "lineCoverage": 0.9885714285714285,
+        "coveredLines": 173,
+        "executableLines": 175
+      },
+      {
+        "name": "DriveTimeLogic.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/DriveTimeLogic.swift",
+        "lineCoverage": 0.9489528795811518,
+        "coveredLines": 725,
+        "executableLines": 764
+      },
+      {
+        "name": "SpeechCapture.swift",
+        "path": "/Users/chaappe/dev/Scedra/Scedra/SpeechCapture.swift",
+        "lineCoverage": 0.11259541984732824,
+        "coveredLines": 59,
+        "executableLines": 524
+      }
+    ]
+  },
+  "ScedraTests.xctest": {
+    "lineCoverage": 0.9382590521380557,
+    "coveredLines": 16610,
+    "executableLines": 17703
+  }
+}

@@ -222,13 +222,17 @@ final class ScedraPlaceTests: XCTestCase {
         XCTAssertNil(PlaceMemory.brandAndRemainder(in: "westwind community barn"))
         XCTAssertNil(PlaceMemory.brandAndRemainder(in: "mcdonalds"))
 
-        let split = PlaceResolver.placeAreaSplits(from: "mcdonalds menlo park").first
-        XCTAssertEqual(split?.place.lowercased(), "mcdonalds")
-        XCTAssertEqual(split?.area.lowercased(), "menlo park")
         XCTAssertTrue(
-            PlaceResolver.searchPlan(for: "mcdonalds menlo park").prefersNamedArea,
-            "brand + area must never fall back to the user or home pin"
+            PlaceResolver.placeAreaSplits(from: "mcdonalds menlo park").isEmpty,
+            "no chain list — a town after a name is still just the typed phrase"
         )
+        XCTAssertFalse(
+            PlaceResolver.searchPlan(for: "mcdonalds menlo park").prefersNamedArea,
+            "only an explicit in/near/at names an area"
+        )
+        let inTown = PlaceResolver.placeAreaSplits(from: "mcdonalds in menlo park").first
+        XCTAssertEqual(inTown?.place.lowercased(), "mcdonalds")
+        XCTAssertEqual(inTown?.area.lowercased(), "menlo park")
         XCTAssertFalse(
             PlaceResolver.searchPlan(for: "mcdonalds").prefersNamedArea,
             "a bare chain name does not pin to a named area"
@@ -337,13 +341,7 @@ final class ScedraPlaceTests: XCTestCase {
         XCTAssertTrue(draft.hasDate)
     }
 
-    func testSplitWestWindStillSearchesWestwind() {
-        XCTAssertEqual(PlaceResolver.joinSplitBrandTokens("west wind barn"), "westwind barn")
-        XCTAssertEqual(PlaceResolver.joinSplitBrandTokens("West wind community barn"), "westwind community barn")
-        XCTAssertEqual(
-            PlaceResolver.resolutionPhrases(for: "west wind barn"),
-            ["west wind barn", "westwind barn"]
-        )
+    func testVenueNameIsSearchedWhole() {
         XCTAssertEqual(
             PlaceResolver.resolutionPhrases(for: "westwind community barn"),
             ["westwind community barn"],
@@ -409,53 +407,36 @@ final class ScedraPlaceTests: XCTestCase {
         XCTAssertTrue(snippet?.contains("27210") == true, snippet ?? "nil")
         XCTAssertTrue(snippet?.localizedCaseInsensitiveContains("altamont") == true, snippet ?? "nil")
         XCTAssertTrue(PlaceResolver.isSpecificAddress("27210 Altamont Rd, Los Altos Hills"))
+        XCTAssertEqual(
+            PlaceResolver.addressLookupCandidates(
+                from: "Westwind Community Barn · 2721O Altamont Rd"
+            ),
+            [
+                "2721O Altamont Rd",
+                "Westwind Community Barn · 2721O Altamont Rd",
+                "Westwind Community Barn",
+            ],
+            "a garbled street must still leave the venue name to search"
+        )
     }
 
-    func testGeocodeRetriesHomeThenUSAfterLastKnown() {
+    func testFailedHomeGeocodeIsNotCached() {
+        XCTAssertFalse(PlaceResolver.shouldRememberHomePin(nil))
+        XCTAssertTrue(
+            PlaceResolver.shouldRememberHomePin(
+                CLLocation(latitude: 37.3349, longitude: -122.0090)
+            )
+        )
+    }
+
+    func testGeocodeTriesLastKnownThenHomeAndNothingMadeUp() {
         let last = CLLocation(latitude: 51.5074, longitude: -0.1278)
         let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
         let centers = PlaceResolver.geocodeRegionCenters(lastKnown: last, home: home)
-        XCTAssertEqual(centers.count, 3)
+        XCTAssertEqual(centers.count, 2)
         XCTAssertEqual(centers[0].coordinate.latitude, last.coordinate.latitude, accuracy: 0.0001)
         XCTAssertEqual(centers[1].coordinate.latitude, home.coordinate.latitude, accuracy: 0.0001)
-        XCTAssertTrue(PlaceResolver.isFallbackSearchLocation(centers[2]))
-
-        let afterLastKnownFails = PlaceResolver.geocodeRegionCenters(lastKnown: nil, home: home)
-        XCTAssertEqual(afterLastKnownFails[0].coordinate.latitude, home.coordinate.latitude, accuracy: 0.0001)
-        XCTAssertTrue(PlaceResolver.isFallbackSearchLocation(afterLastKnownFails[1]))
-    }
-
-    func testSearchHintNeverLeavesLocalSearchWithoutARegionCenter() {
-        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
-        let last = CLLocation(latitude: 37.3349, longitude: -122.0090)
-        XCTAssertEqual(
-            PlaceResolver.searchHint(home: home, lastKnown: last, searchFrom: .home).coordinate.latitude,
-            home.coordinate.latitude,
-            accuracy: 0.0001,
-            "Home wins over last-known when Search from is Home"
-        )
-        XCTAssertEqual(
-            PlaceResolver.searchHint(home: home, lastKnown: last, searchFrom: .currentLocation).coordinate.latitude,
-            last.coordinate.latitude,
-            accuracy: 0.0001,
-            "current/last-known wins over Home when Search from is Current location"
-        )
-        XCTAssertEqual(
-            PlaceResolver.searchHint(home: nil, lastKnown: last).coordinate.latitude,
-            last.coordinate.latitude,
-            accuracy: 0.0001
-        )
-        let fallback = PlaceResolver.searchHint(home: nil, lastKnown: nil)
-        XCTAssertTrue(CLLocationCoordinate2DIsValid(fallback.coordinate))
-        XCTAssertTrue(PlaceResolver.isFallbackSearchLocation(fallback))
-        XCTAssertFalse(PlaceResolver.isFallbackSearchLocation(home))
-
-        let region = PlaceResolver.localSearchRegion(
-            around: fallback,
-            radius: PlaceResolver.fallbackSearchRadiusMeters
-        )
-        XCTAssertGreaterThan(region.span.latitudeDelta, 0)
-        XCTAssertGreaterThan(region.span.longitudeDelta, 0)
+        XCTAssertTrue(PlaceResolver.geocodeRegionCenters(lastKnown: nil, home: nil).isEmpty)
     }
 
     @MainActor
@@ -548,74 +529,200 @@ final class ScedraPlaceTests: XCTestCase {
                 searchFrom: .currentLocation,
                 hasLocationPin: true
             ),
-            .namedArea,
-            "a named area still wins"
+            .currentLocation,
+            "a town after a name is still searched from her, not treated as a built-in area"
         )
     }
 
-    func testDistinctiveLookupPlanDoesNotStopAtHome() {
-        let westwind = PlaceResolver.lookupPlan(
-            for: "Westwind Community Barn",
-            searchFrom: .home,
-            homeAddressIsSet: true,
-            hasLocationPin: true
-        )
-        XCTAssertTrue(westwind.isDistinctiveVenue)
-        XCTAssertFalse(westwind.prefersNamedArea)
-        XCTAssertEqual(westwind.searchAnchors, [.lastKnown, .home, .continentalUS])
-        XCTAssertTrue(westwind.geocodeAfterSearch)
-        XCTAssertEqual(westwind.queries.first, "Westwind Community Barn")
-        XCTAssertTrue(PlaceResolver.lookupQueries(for: "the Westwind Community Barn").contains("Westwind Community Barn"))
+    private func hit(_ name: String, _ address: String = "", _ latitude: Double, _ longitude: Double) -> PlaceCandidate {
+        PlaceCandidate(name: name, address: address, latitude: latitude, longitude: longitude)
+    }
 
-        let coffee = PlaceResolver.lookupPlan(
-            for: "coffee",
-            searchFrom: .home,
-            homeAddressIsSet: true,
-            hasLocationPin: true
+    func testPickerTakesTheNearestBranchOfTheNamedPlace() {
+        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
+        let picked = PlacePicker.pick(
+            [
+                hit("Jamba", "University Ave, Palo Alto", 37.4445, -122.1610),
+                hit("Sidewalk Juice", "Market St, San Francisco", 37.7890, -122.4010),
+                hit("Sidewalk Juice", "California Ave, Palo Alto", 37.4280, -122.1430),
+            ],
+            query: "sidewalk juice",
+            anchors: [home]
         )
-        XCTAssertFalse(coffee.isDistinctiveVenue)
-        XCTAssertEqual(coffee.searchAnchors, [.home], "generic coffee stays Home-first")
-        XCTAssertFalse(coffee.geocodeAfterSearch)
+        XCTAssertEqual(picked?.address, "California Ave, Palo Alto")
+    }
 
-        let mcdonalds = PlaceResolver.lookupPlan(
-            for: "mcdonalds",
-            searchFrom: .home,
-            homeAddressIsSet: true,
-            hasLocationPin: true
+    func testPickerNeverSubstitutesADifferentBusiness() {
+        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
+        XCTAssertNil(
+            PlacePicker.pick(
+                [hit("Jamba", "University Ave", 37.4445, -122.1610), hit("Lululemon", "University Ave", 37.4450, -122.1600)],
+                query: "sidewalk juice",
+                anchors: [home]
+            ),
+            "no name match means no place — not the nearest juice bar"
         )
-        XCTAssertEqual(mcdonalds.searchAnchors, [.home])
+        let lulus = PlacePicker.pick(
+            [hit("Lululemon", "University Ave", 37.4450, -122.1600), hit("Lulu's", "El Camino Real", 37.4300, -122.1300)],
+            query: "lulus",
+            anchors: [home]
+        )
+        XCTAssertEqual(lulus?.name, "Lulu's")
+    }
+
+    func testPickerRejectsAMatchTooFarAway() {
+        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
+        XCTAssertNil(
+            PlacePicker.pick(
+                [hit("Boba Guys", "Broadway, New York", 40.7200, -73.9900)],
+                query: "boba guys",
+                anchors: [home]
+            )
+        )
+    }
+
+    func testAKindOfPlaceIsLeftForHerToChoose() {
+        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
+        let hits = [
+            hit("Philz Coffee", "Forest Ave", 37.4500, -122.1600),
+            hit("Blue Bottle Coffee", "Hamilton Ave", 37.4425, -122.1435),
+            hit("Coffee & More", "Redwood City", 37.4850, -122.2300),
+        ]
+        XCTAssertNil(
+            PlacePicker.pick(hits, query: "coffee", anchors: [home]),
+            "different businesses that share a word are a choice, not a guess"
+        )
+        let options = PlacePicker.ranked(hits, query: "coffee", anchors: [home], nearestFirst: true)
+        XCTAssertEqual(options.count, 3)
+        XCTAssertEqual(Set(options.map(\.hit.name)), Set(hits.map(\.name)))
+    }
+
+    func testChoicesDropDuplicatesAndPushStopsToTheEnd() {
+        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
+        var stop = hit("Starbucks", "University Ave", 37.4440, -122.1610)
+        stop.isTransitOrParking = true
+        let options = PlacePicker.ranked(
+            [
+                stop,
+                hit("Starbucks", "151 University Ave", 37.4450, -122.1620),
+                hit("Starbucks", "151 University Ave", 37.44502, -122.16201),
+                hit("Starbucks", "2000 El Camino Real", 37.4280, -122.1420),
+            ],
+            query: "starbucks",
+            anchors: [home]
+        )
+        XCTAssertEqual(options.count, 3)
+        XCTAssertTrue(options.last?.hit.isTransitOrParking == true)
     }
 
     func testNamedVenueWinsOverCloserGenericPOI() {
         let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
-        let generic = PlaceCandidate(
-            name: "Los Altos Community Center",
-            address: "1 Main St",
-            latitude: 37.4419,
-            longitude: -122.1430
-        )
-        let westwind = PlaceCandidate(
-            name: "Westwind Community Barn",
-            address: "27210 Altamont Rd, Los Altos Hills",
-            latitude: 37.3576,
-            longitude: -122.1503
-        )
-        let picked = PlaceResolver.preferredCandidate(
-            from: [generic, westwind],
-            query: "Westwind Community Barn",
-            near: home,
-            distinctive: true
-        )
+        let generic = hit("Los Altos Community Center", "1 Main St", 37.4419, -122.1430)
+        let westwind = hit("Westwind Community Barn", "27210 Altamont Rd, Los Altos Hills", 37.3576, -122.1503)
+        let picked = PlacePicker.pick([generic, westwind], query: "Westwind Community Barn", anchors: [home])
         XCTAssertEqual(picked?.name, "Westwind Community Barn")
-        XCTAssertEqual(picked?.latitude ?? 0, 37.3576, accuracy: 0.0001)
-
-        let genericOnly = PlaceResolver.preferredCandidate(
-            from: [generic],
-            query: "Westwind Community Barn",
-            near: home,
-            distinctive: true
+        XCTAssertNil(
+            PlacePicker.pick([generic], query: "Westwind Community Barn", anchors: [home]),
+            "a nearby Community Center must not steal a named venue"
         )
-        XCTAssertNil(genericOnly, "a nearby Community Center must not steal a named venue")
+    }
+
+    func testPickerCasesSeenInLiveAppleMapsResults() {
+        let home = CLLocation(latitude: 37.4444, longitude: -122.1600)
+        func pick(_ hits: [PlaceCandidate], _ query: String) -> PlaceCandidate? {
+            PlacePicker.pick(hits, query: query, anchors: [home])
+        }
+        XCTAssertEqual(
+            pick([
+                hit("Levi's", "660 Stanford Shopping Center, Palo Alto", 37.4430, -122.1710),
+                hit("Stanford Shopping Center", "660 Stanford Shopping Center, Palo Alto", 37.4435, -122.1720),
+            ], "stanford shopping center")?.name,
+            "Stanford Shopping Center",
+            "a store whose address is the mall is not the mall"
+        )
+        XCTAssertEqual(
+            pick([
+                hit("Stanford Stadium Express", "625 Nelson Rd", 37.4340, -122.1610),
+                hit("Stanford Stadium", "625 Nelson Rd", 37.4345, -122.1612),
+            ], "stanford stadium")?.name,
+            "Stanford Stadium"
+        )
+        XCTAssertNil(pick([hit("Sizzling Lunch", "Foster City", 37.5590, -122.2700)], "lunch"))
+        XCTAssertNil(pick([hit("Cavallo Point", "Sausalito", 37.8330, -122.4780)], "cava"))
+        XCTAssertNil(pick([hit("Cava 22", "San Francisco", 37.7550, -122.4190)], "cava"), "one word inside a name 40 km away")
+        XCTAssertEqual(pick([hit("Philz Coffee", "Forest Ave", 37.4430, -122.1590)], "philz")?.name, "Philz Coffee")
+        XCTAssertEqual(
+            pick([
+                hit("Chick-fil-A Delivery", "Menlo Park", 37.4500, -122.1700),
+                hit("Chick-fil-A", "El Camino Real, Palo Alto", 37.4300, -122.1400),
+            ], "chick fil a")?.name,
+            "Chick-fil-A"
+        )
+        var parking = hit("Stanford Shopping Center", "Parking Lot", 37.4436, -122.1650)
+        parking.isTransitOrParking = true
+        XCTAssertEqual(
+            pick([parking, hit("Stanford Shopping Center", "660 Stanford Shopping Center", 37.4435, -122.1720)], "stanford shopping center")?.address,
+            "660 Stanford Shopping Center",
+            "a lot named after the place is not the place"
+        )
+        XCTAssertEqual(
+            pick([hit("Sidewalk Juice", "San Mateo", 37.5400, -122.3000)], "sidwalk juice")?.name,
+            "Sidewalk Juice",
+            "one missing letter is still what she meant"
+        )
+    }
+
+    func testAutocompleteSuggestionMustStillReadAsWhatSheTyped() {
+        XCTAssertTrue(PlacePicker.resembles("Sidewalk Juice", typed: "sidwalk juice"))
+        XCTAssertTrue(PlacePicker.resembles("Lulu's", typed: "lulus"))
+        XCTAssertFalse(PlacePicker.resembles("Sam's Club", typed: "lunch with sam"))
+    }
+
+    func testLocationIntentKeepsAddressesAndNamedTowns() {
+        let venueAndTown = LocationIntent.parse("Nobu Palo Alto")
+        XCTAssertEqual(venueAndTown.destination.lowercased(), "nobu palo alto")
+        XCTAssertNil(venueAndTown.statedArea, "a trailing town is confirmed by geocode, not a word list")
+        let atTown = LocationIntent.parse("coffee in menlo park")
+        XCTAssertEqual(atTown.destination.lowercased(), "coffee")
+        XCTAssertEqual(atTown.statedArea?.lowercased(), "menlo park")
+        XCTAssertFalse(atTown.isAddress)
+        let street = LocationIntent.parse("123 Main Street, San Francisco")
+        XCTAssertTrue(street.isAddress)
+        XCTAssertNil(street.statedArea)
+        let bare = LocationIntent.parse("Starbucks")
+        XCTAssertNil(bare.statedArea)
+        XCTAssertEqual(bare.destination.lowercased(), "starbucks")
+    }
+
+    func testNamedTownBeatsACloserWrongCity() {
+        let menlo = CLLocation(latitude: 37.4529, longitude: -122.1817)
+        var local = hit("Blue Bottle Coffee", "University Ave, Palo Alto", 37.4440, -122.1610)
+        local.city = "Palo Alto"
+        var requested = hit("Blue Bottle Coffee", "Santa Cruz Ave, Menlo Park", 37.4510, -122.1830)
+        requested.city = "Menlo Park"
+        let picked = PlacePicker.pick(
+            [local, requested],
+            query: "Blue Bottle in Menlo Park",
+            anchors: [menlo],
+            requiredArea: "Menlo Park"
+        )
+        XCTAssertEqual(picked?.city, "Menlo Park")
+    }
+
+    func testTwoNearbyBranchesStayAChoice() {
+        let home = CLLocation(latitude: 37.4419, longitude: -122.1430)
+        let decision = PlacePicker.decide(
+            [
+                hit("Subway", "Santa Cruz Ave, Menlo Park", 37.4515, -122.1850),
+                hit("Subway", "Willow Rd, Menlo Park", 37.4520, -122.1700),
+                hit("Subway", "Middlefield Rd, Palo Alto", 37.4360, -122.1280),
+            ],
+            query: "subway",
+            anchors: [home]
+        )
+        XCTAssertNil(decision.best, "several local branches must not auto-pin")
+        XCTAssertEqual(decision.confidence, .ambiguous)
+        XCTAssertGreaterThanOrEqual(decision.ranked.count, 3)
     }
 
     func testRememberedWestwindReusesThePinWithoutMaps() throws {
@@ -635,4 +742,112 @@ final class ScedraPlaceTests: XCTestCase {
         XCTAssertEqual(place?.latitude ?? 0, 37.3576, accuracy: 0.0001)
         XCTAssertTrue(place?.address.contains("27210") == true, place?.address ?? "")
     }
+
+    func testNamedVenueDisplayNameWinsOverStreetNumber() {
+        XCTAssertEqual(
+            PlaceResolver.displayName(
+                geocodedName: "27210 Altamont Rd",
+                fallbackName: "Westwind Community Barn · 27210 Altamont Rd, Los Altos Hills"
+            ),
+            "Westwind Community Barn"
+        )
+        XCTAssertEqual(
+            PlaceResolver.displayName(
+                geocodedName: "27210 Altamont Rd",
+                fallbackName: "westwind community barn"
+            ),
+            "westwind community barn"
+        )
+        XCTAssertEqual(
+            PlaceResolver.displayName(
+                geocodedName: "1 Apple Park Way",
+                fallbackName: "1 Apple Park Way, Cupertino, CA"
+            ),
+            "1 Apple Park Way"
+        )
+    }
+
+    func testGeocodedVenueWithStreetIsNotANamedArea() {
+        XCTAssertFalse(
+            PlaceResolver.looksLikeNamedArea(
+                locality: "Los Altos Hills",
+                subLocality: nil,
+                name: "Westwind Community Barn",
+                thoroughfare: "Altamont Rd",
+                subThoroughfare: "27210",
+                area: "westwind community barn"
+            ),
+            "a geocoded venue with a street is not a town — skipping it dropped the pin"
+        )
+        XCTAssertTrue(
+            PlaceResolver.looksLikeNamedArea(
+                locality: "Menlo Park",
+                subLocality: nil,
+                name: "Menlo Park",
+                thoroughfare: nil,
+                subThoroughfare: nil,
+                area: "menlo park"
+            )
+        )
+    }
+
+    func testNamedAreaDoesNotAllowUnscopedHomeFallback() {
+        XCTAssertFalse(
+            PlaceResolver.searchPlan(for: "mcdonalds in menlo park").allowsUnscopedFallback,
+            "an explicit area must not pick the store by Home"
+        )
+        XCTAssertTrue(PlaceResolver.searchPlan(for: "westwind community barn").allowsUnscopedFallback)
+        XCTAssertTrue(PlaceResolver.searchPlan(for: "mcdonalds").allowsUnscopedFallback)
+        XCTAssertTrue(
+            PlaceResolver.searchPlan(for: "mcdonalds menlo park").allowsUnscopedFallback,
+            "without in/near the phrase is just a name search"
+        )
+    }
+
+    func testPinlessResolvedPlaceIsNotAUsableHit() {
+        let pinless = ResolvedPlace(name: "School", address: "1 Main", latitude: nil, longitude: nil)
+        XCTAssertFalse(pinless.hasUsablePin)
+        let pinned = ResolvedPlace(
+            name: "School",
+            address: "1 Main",
+            latitude: 37.44,
+            longitude: -122.14
+        )
+        XCTAssertTrue(pinned.hasUsablePin)
+    }
+
+    func testPlaceMemoryDoesNotCacheAFailedPin() {
+        PlaceMemory.resetForTests()
+        defer { PlaceMemory.resetForTests() }
+        PlaceMemory.remember(
+            title: "dentist",
+            location: "Stanford Hospital",
+            latitude: nil,
+            longitude: nil
+        )
+        XCTAssertNil(
+            PlaceMemory.remembered(forTitle: "dentist"),
+            "a failed pin must not be remembered so the next pass can ask Maps again"
+        )
+    }
+
+    func testExistingAppleEventReadsStreetFromNotes() {
+        let start = Date().addingTimeInterval(3_600)
+        let item = TodayItem(
+            id: "apple-physical",
+            title: "Physical",
+            start: start,
+            end: start.addingTimeInterval(2_700),
+            isAllDay: false,
+            location: "Peninsula Family Health",
+            notes: "Address 11800 Willow Road, Suite 240, Menlo Park, CA 94025",
+            latitude: nil,
+            longitude: nil
+        )
+        let query = CalendarTravelBackfill.destinationQuery(for: item)
+        XCTAssertTrue(query?.localizedCaseInsensitiveContains("Peninsula") == true, query ?? "nil")
+        XCTAssertTrue(query?.contains("11800") == true, query ?? "nil")
+        XCTAssertTrue(CalendarTravelBackfill.needsTravelRetry(item), "missing pin must retry")
+    }
+
 }

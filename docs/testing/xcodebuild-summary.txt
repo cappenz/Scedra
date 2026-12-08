@@ -1,0 +1,25 @@
+7194:	 Executed 511 tests, with 3 tests skipped and 9 failures (0 unexpected) in 63.461 (63.567) seconds
+7195-Test Suite 'All tests' failed at 2026-12-07 17:32:12.958.
+7196:	 Executed 511 tests, with 3 tests skipped and 9 failures (0 unexpected) in 63.461 (63.569) seconds
+7197-2026-12-07 17:42:13.484 xcodebuild[21921:5943887]  IDETestOperationsObserverDebug: Failure collecting diagnostics from simulator: Timed out after 600.0 seconds while waiting for a response from the invoked process
+7198-2026-12-07 17:42:13.551 xcodebuild[21921:5940129] [MT] IDETestOperationsObserverDebug: 682.538 elapsed -- Testing started completed.
+7199-2026-12-07 17:42:13.551 xcodebuild[21921:5940129] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start
+7200-2026-12-07 17:42:13.551 xcodebuild[21921:5940129] [MT] IDETestOperationsObserverDebug: 682.538 sec, +682.538 sec -- end
+7201-
+7202-Test session results, code coverage, and logs:
+7203-	/tmp/scedra-coverage2/TestResults.xcresult
+7204-
+7205:Failing tests:
+7206-	ScedraCaptureTests.testGluedIMessageRecognizedLinesBecomeReadableTranscript()
+7207-	ScedraCaptureTests.testMessyPortalRecognizedLinesBecomeReadableTranscriptAndExamTitle()
+7208-	ScedraDriveTimeTests.testZeroGapReplanRemovesStaleHomeLegsAndKeepsThrottleSibling()
+7209-	ScedraLogicTests.testStringCatalogCoversPhoneLanguages()
+7210-	ScedraPlaceTests.testNamedTownBeatsACloserWrongCity()
+7211-	ScedraPlaceTests.testPickerCasesSeenInLiveAppleMapsResults()
+7212-	ScedraPlaceTests.testPickerCasesSeenInLiveAppleMapsResults()
+7213-	ScedraPlaceTests.testPickerCasesSeenInLiveAppleMapsResults()
+7214-	ScedraPlaceTests.testPickerCasesSeenInLiveAppleMapsResults()
+7215-
+7216:** TEST FAILED **
+7217-
+7218-Testing started

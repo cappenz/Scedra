@@ -57,3 +57,19 @@ The app asks when a feature needs permission.
 1. Open `Scedra.xcodeproj` in Xcode.
 2. Choose an iPhone simulator or a signed device.
 3. Run.
+
+Do not commit secrets, `.env` files, signing certificates, or local Xcode user data.
+
+## Testing
+
+Overview, examples, and coverage notes: **[docs/testing/TESTING.md](docs/testing/TESTING.md)**
+
+| Metric | Baseline | Latest |
+|---|---|---|
+| Tests executed | 477 | **511** |
+| Passed | 467 | **502** |
+| Failed (unique) | 7 | **6** ([known issues](docs/testing/KNOWN_ISSUES.md)) |
+| Skipped | 3 | **3** |
+| `Scedra.app` coverage | 45.19% | **56.27%** (+11.08 pp, +3 100 lines) |
+
+Also under [`docs/testing/`](docs/testing/): [SUMMARY.md](docs/testing/SUMMARY.md), [KNOWN_ISSUES.md](docs/testing/KNOWN_ISSUES.md), [coverage-full.txt](docs/testing/coverage-full.txt), [coverage-scedra-app-by-file.txt](docs/testing/coverage-scedra-app-by-file.txt).

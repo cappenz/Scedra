@@ -23,12 +23,12 @@ final class ScedraDriveTimeTests: XCTestCase {
         )
     }
 
-    func testDefaultDriveTimePlacementIsPartOfEvent() {
-        XCTAssertEqual(DriveTimePlacement.partOfEvent.rawValue, "partOfEvent")
+    func testDefaultDriveTimePlacementIsSeparateEvent() {
+        XCTAssertEqual(DriveTimePlacement.separateEvent.rawValue, "separateEvent")
         XCTAssertEqual(UserProfile.driveTimePlacementKey, "scedra.driveTimePlacement")
         let defaults = UserDefaults(suiteName: "scedra.driveTime.default")!
         defaults.removePersistentDomain(forName: "scedra.driveTime.default")
-        XCTAssertEqual(DriveTimePlacement.resolved(defaults: defaults), .partOfEvent)
+        XCTAssertEqual(DriveTimePlacement.resolved(defaults: defaults), .separateEvent)
     }
 
     func testPartOfEventPadsInboundOnlyAndWritesDriveHomeAfter() throws {
@@ -424,6 +424,33 @@ final class ScedraDriveTimeTests: XCTestCase {
             CalendarTravelBackfill.destinationQuery(for: namePlusNotes),
             "Westwind Community Barn · 27210 Altamont Rd, Los Altos Hills"
         )
+
+        let titleOnly = TodayItem(
+            id: "ek-class",
+            title: "Class",
+            start: time(8),
+            end: time(9),
+            isAllDay: false,
+            location: nil
+        )
+        XCTAssertNil(
+            CalendarTravelBackfill.destinationQuery(for: titleOnly),
+            "a title is not a place — do not invent Drive to Class"
+        )
+        XCTAssertFalse(titleOnly.hasRealPlace)
+        XCTAssertFalse(CalendarTravelBackfill.shouldEstimate(titleOnly))
+
+        let namedPlace = TodayItem(
+            id: "ek-target",
+            title: "Errand",
+            start: time(15),
+            end: time(16),
+            isAllDay: false,
+            location: "Target"
+        )
+        XCTAssertTrue(namedPlace.hasRealPlace)
+        XCTAssertEqual(CalendarTravelBackfill.destinationQuery(for: namedPlace), "Target")
+        XCTAssertTrue(CalendarTravelBackfill.shouldEstimate(namedPlace))
     }
 
     func testRetryPrefersEventsWithoutDriveSibling() {
@@ -868,6 +895,8 @@ final class ScedraDriveTimeTests: XCTestCase {
             place: "Clinic",
             appointmentTitle: "Dentist",
             placement: .separateEvent,
+            existingDriveEventIdentifier: "ek-in",
+            existingReturnDriveEventIdentifier: "ek-out",
             source: .existingCalendarEvent,
             neighbors: DriveNeighborContext(
                 onwardPlace: "12 Home Lane",
@@ -877,6 +906,8 @@ final class ScedraDriveTimeTests: XCTestCase {
         )
         XCTAssertNil(plan.driveEvent)
         XCTAssertNil(plan.returnDriveEvent)
+        XCTAssertNil(plan.removeDriveEventIdentifier, "GEOError -3 / nil must not delete Drive to")
+        XCTAssertNil(plan.removeReturnDriveEventIdentifier, "GEOError -3 / nil must not delete Drive home")
     }
 
     func testTightDayChainDrivesFromBobaToWalmartNotHome() {
@@ -1065,13 +1096,21 @@ final class ScedraDriveTimeTests: XCTestCase {
         XCTAssertNil(DriveChainLogic.connectingDriveWindow(firstEnd: time(14), secondStart: time(14), minutes: 0))
         XCTAssertNil(DriveChainLogic.connectingDriveWindow(firstEnd: time(14), secondStart: time(14), minutes: -3))
 
-        let fits = DriveChainLogic.connectingDriveWindow(
-            firstEnd: time(14),
-            secondStart: time(14, 20),
-            minutes: 12
+        // When the drive fits the gap, connectingDriveWindow is straddle-only and
+        // returns nil; plan uses hopAfter to place Maps minutes after A instead.
+        XCTAssertNil(
+            DriveChainLogic.connectingDriveWindow(
+                firstEnd: time(14),
+                secondStart: time(14, 20),
+                minutes: 12
+            ),
+            "a drive that fits the gap is not a straddling connecting window"
         )
-        XCTAssertEqual(fits?.start, time(14))
-        XCTAssertEqual(fits?.end, time(14, 12))
+        let hop = DriveChainLogic.hopAfter(time(14), minutes: 12)
+        XCTAssertEqual(hop?.start, time(14))
+        XCTAssertEqual(hop?.end, time(14, 12))
+        XCTAssertNil(DriveChainLogic.hopAfter(time(14), minutes: 0))
+        XCTAssertNil(DriveChainLogic.hopAfter(time(14), minutes: -3))
 
         let zeroGap = DriveChainLogic.connectingDriveWindow(
             firstEnd: time(14),
@@ -1349,6 +1388,214 @@ final class ScedraDriveTimeTests: XCTestCase {
         XCTAssertTrue(nilPlan.legs.isEmpty, "nil Maps minutes must not invent a drive")
     }
 
+    func testRecurringOccurrenceDriveBelongsOnlyToItsOwnDay() {
+        let dayStart = calendar.startOfDay(for: day)
+        let dayEnd = dayStart.addingTimeInterval(86_400)
+        let tomorrow = { (date: Date) in date.addingTimeInterval(86_400) }
+        let anchors = [
+            DriveChainAnchor(id: "ek-work", start: time(9), end: time(17)),
+            DriveChainAnchor(id: "ek-work", start: tomorrow(time(9)), end: tomorrow(time(17))),
+        ]
+        let key = DriveChainLogic.chainKey(from: nil, to: "ek-work")
+        let todays = DriveChainExistingSibling(id: "d1", chainKey: key, start: time(8, 30), end: time(9))
+        let tomorrows = DriveChainExistingSibling(
+            id: "d2",
+            chainKey: key,
+            start: tomorrow(time(8, 30)),
+            end: tomorrow(time(9))
+        )
+        XCTAssertTrue(DriveChainLogic.siblingBelongs(todays, dayStart: dayStart, dayEnd: dayEnd, anchors: anchors))
+        XCTAssertFalse(DriveChainLogic.siblingBelongs(tomorrows, dayStart: dayStart, dayEnd: dayEnd, anchors: anchors))
+    }
+
+    func testOvernightEventDriveHomeBelongsToTheStartDay() {
+        let dayStart = calendar.startOfDay(for: day)
+        let nextStart = dayStart.addingTimeInterval(86_400)
+        let party = DriveChainAnchor(id: "ek-party", start: time(22), end: time(23, 59).addingTimeInterval(3600))
+        let home = DriveChainExistingSibling(
+            id: "d-home",
+            chainKey: DriveChainLogic.chainKey(from: "ek-party", to: nil),
+            start: party.end,
+            end: party.end.addingTimeInterval(20 * 60)
+        )
+        XCTAssertTrue(DriveChainLogic.siblingBelongs(home, dayStart: dayStart, dayEnd: nextStart, anchors: [party]))
+        XCTAssertFalse(
+            DriveChainLogic.siblingBelongs(
+                home,
+                dayStart: nextStart,
+                dayEnd: nextStart.addingTimeInterval(86_400),
+                anchors: [party]
+            ),
+            "The next day's pass must not re-plan or delete the start day's Drive home"
+        )
+    }
+
+    func testOrphanDriveBelongsToTheDayItSitsOn() {
+        let dayStart = calendar.startOfDay(for: day)
+        let orphan = DriveChainExistingSibling(
+            id: "d-orphan",
+            chainKey: DriveChainLogic.chainKey(from: nil, to: "ek-deleted"),
+            start: time(10),
+            end: time(10, 20)
+        )
+        XCTAssertTrue(
+            DriveChainLogic.siblingBelongs(orphan, dayStart: dayStart, dayEnd: dayStart.addingTimeInterval(86_400), anchors: [])
+        )
+    }
+
+    func testUserMadeDriveIsNotScedraOwned() {
+        XCTAssertTrue(DriveTimeLogic.isUserMadeDrive(title: "Drive to work", notes: "bring badge"))
+        XCTAssertFalse(DriveTimeLogic.isUserMadeDrive(title: "Dentist", notes: nil))
+        XCTAssertFalse(
+            DriveTimeLogic.isUserMadeDrive(
+                title: "Drive to Dentist",
+                notes: DriveTimeLogic.driveNotes(forAppointment: "ek-dentist")
+            )
+        )
+    }
+
+    func testUserMadeDriveSuppressesOverlappingScedraLeg() {
+        let leg = DriveChainLeg(
+            kind: .fromHome,
+            fromID: nil,
+            toID: "ek-work",
+            fromTitle: "Home",
+            toTitle: "Work",
+            start: time(8, 35),
+            end: time(9),
+            location: "Office",
+            minutes: 25,
+            existingIdentifier: "scedra-copy"
+        )
+        let later = DriveChainLeg(
+            kind: .toHome,
+            fromID: "ek-work",
+            toID: nil,
+            fromTitle: "Work",
+            toTitle: "Home",
+            start: time(17),
+            end: time(17, 25),
+            location: "Home",
+            minutes: 25
+        )
+        let plan = DriveChainLogic.droppingLegs(
+            coveredBy: [(start: time(8, 30), end: time(9))],
+            from: DriveChainPlan(legs: [leg, later], removeIdentifiers: [])
+        )
+        XCTAssertEqual(plan.legs.map(\.kind), [.toHome])
+        XCTAssertEqual(plan.removeIdentifiers, ["scedra-copy"])
+    }
+
+    func testTitleOnlyStopsAreNotAwayAndTenHourGapIsNotAConnectingDrive() {
+        let morning = DriveChainStop(
+            id: "ek-class",
+            title: "Class",
+            place: "",
+            start: time(8),
+            end: time(9),
+            usesHome: true
+        )
+        let evening = DriveChainStop(
+            id: "ek-dinner",
+            title: "Dinner",
+            place: "",
+            start: time(18),
+            end: time(19),
+            usesHome: true
+        )
+        XCTAssertFalse(DriveChainLogic.isAway(morning))
+        XCTAssertFalse(DriveChainLogic.isAway(evening))
+        let emptyPlan = DriveChainLogic.plan(
+            stops: [morning, evening],
+            estimates: DriveChainEstimates(
+                fromHome: ["ek-class": 600, "ek-dinner": 600],
+                toHome: ["ek-class": 600, "ek-dinner": 600],
+                between: ["ek-class|ek-dinner": 600]
+            ),
+            minHomeMinutes: 20
+        )
+        XCTAssertTrue(emptyPlan.legs.isEmpty, "no location means no Drive to")
+
+        let clinic = DriveChainStop(
+            id: "ek-clinic",
+            title: "Clinic",
+            place: "Clinic",
+            start: time(8),
+            end: time(9),
+            usesHome: false
+        )
+        let barn = DriveChainStop(
+            id: "ek-barn",
+            title: "Riding",
+            place: "Barn",
+            start: time(18),
+            end: time(19),
+            usesHome: false
+        )
+        let longGap = DriveChainLogic.plan(
+            stops: [clinic, barn],
+            estimates: DriveChainEstimates(
+                fromHome: ["ek-clinic": 18, "ek-barn": 22],
+                toHome: ["ek-clinic": 18, "ek-barn": 22],
+                between: ["ek-clinic|ek-barn": 540]
+            ),
+            minHomeMinutes: 20,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertFalse(longGap.legs.contains { $0.kind == .between }, "a 10-hour gap is not Drive to B from A")
+        XCTAssertEqual(longGap.legs.map(\.kind), [.fromHome, .toHome, .fromHome, .toHome])
+
+        let junk = DriveChainExistingSibling(
+            id: "drive-junk",
+            chainKey: DriveChainLogic.chainKey(from: "ek-class", to: "ek-dinner"),
+            start: time(9),
+            end: time(18)
+        )
+        XCTAssertTrue(
+            DriveChainLogic.isJunkSibling(junk, stops: [morning, evening]),
+            "Drive to between title-only events must be deleted"
+        )
+
+        let tenHourDriveTo = DriveChainExistingSibling(
+            id: "drive-ten-hour",
+            chainKey: DriveChainLogic.chainKey(from: nil, to: "ek-clinic"),
+            start: time(8).addingTimeInterval(-10 * 3600),
+            end: time(8)
+        )
+        XCTAssertTrue(
+            DriveChainLogic.isJunkSibling(tenHourDriveTo, stops: [clinic, barn]),
+            "a 10-hour Drive to is not Maps minutes"
+        )
+        XCTAssertFalse(DriveChainLogic.isPlausibleMapsMinutes(600))
+        XCTAssertTrue(DriveChainLogic.isPlausibleMapsMinutes(18))
+    }
+
+    func testNewScedraEventStillGetsDriveHomeWhenLocationIsKnown() {
+        let dentist = DriveChainStop(
+            id: "scedra-dentist",
+            title: "Dentist",
+            place: "Clinic",
+            start: time(10),
+            end: time(11),
+            usesHome: false,
+            padsInbound: true
+        )
+        let plan = DriveChainLogic.plan(
+            stops: [dentist],
+            estimates: DriveChainEstimates(
+                fromHome: ["scedra-dentist": 18],
+                toHome: ["scedra-dentist": 20]
+            ),
+            minHomeMinutes: 20,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertFalse(plan.legs.contains { $0.kind == .fromHome }, "part-of-event already covers inbound")
+        XCTAssertEqual(plan.legs.map(\.kind), [.toHome], "new Confirm must still get Drive home")
+        XCTAssertEqual(plan.legs[0].start, time(11))
+        XCTAssertEqual(plan.legs[0].end, time(11, 20))
+        XCTAssertEqual(plan.legs[0].title, ScedraString("Drive home"))
+    }
+
     func testZeroGapReplanRemovesStaleHomeLegsAndKeepsThrottleSibling() {
         let boba = DriveChainStop(
             id: "ek-boba",
@@ -1399,6 +1646,23 @@ final class ScedraDriveTimeTests: XCTestCase {
             "GEOError -3 / nil estimates must not delete the last good Drive to B from A"
         )
         XCTAssertNil(throttled.legs.first { $0.kind == .between })
+
+        let homeEstimatesNoBetween = DriveChainLogic.plan(
+            stops: [boba, target],
+            estimates: DriveChainEstimates(
+                fromHome: ["ek-boba": 15, "ek-target": 15],
+                toHome: ["ek-boba": 15, "ek-target": 15]
+            ),
+            minHomeMinutes: 30,
+            existingIdentifiers: [betweenKey: "ek-drive-between"],
+            staleIdentifiers: ["ek-drive-between"]
+        )
+        XCTAssertTrue(
+            homeEstimatesNoBetween.removeIdentifiers.isEmpty,
+            "home minutes without A→B must not delete Drive to B from A when the gap is too tight to go home"
+        )
+        XCTAssertNil(homeEstimatesNoBetween.legs.first { $0.kind == .between })
+        XCTAssertFalse(HomeGapLogic.canGoHome(gap: 0, aToHome: 15, homeToB: 15, minHomeMinutes: 30, buffer: 0))
     }
 
     func testStraddlingBetweenDriveIsNotFreeTimeAtHome() {
@@ -1617,5 +1881,261 @@ final class ScedraDriveTimeTests: XCTestCase {
             "nil / throttled estimates must not delete the last good Drive to B from A"
         )
         XCTAssertNil(plan.legs.first { $0.kind == .between })
+    }
+
+    func testDemoDayHomePlusTwoAwayNeverProducesZeroLegs() {
+        let target = DriveChainStop(
+            id: "ek-target",
+            title: "target",
+            place: "Target",
+            start: time(15),
+            end: time(16),
+            usesHome: false
+        )
+        let heart = DriveChainStop(
+            id: "ek-heart",
+            title: "Heart",
+            place: "H Mart",
+            start: time(16, 20),
+            end: time(17, 20),
+            usesHome: false
+        )
+        let estimates = DriveChainEstimates(
+            fromHome: ["ek-target": 21, "ek-heart": 21],
+            toHome: ["ek-target": 21, "ek-heart": 21],
+            between: ["ek-target|ek-heart": 15]
+        )
+        let plan = DriveChainLogic.plan(
+            stops: [target, heart],
+            estimates: estimates,
+            minHomeMinutes: 30,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertFalse(plan.legs.isEmpty, "Home + two away events with Maps minutes must write drives")
+        XCTAssertEqual(plan.legs.map(\.kind), [.fromHome, .between, .toHome])
+        XCTAssertEqual(plan.legs[0].title, ScedraString("Drive to target"))
+        XCTAssertEqual(plan.legs[1].title, ScedraString("Drive to Heart from target"))
+        XCTAssertEqual(plan.legs[2].title, ScedraString("Drive home"))
+    }
+
+    func testMapsNeedsPrioritizeBetweenThenFirstInboundAndLastHome() {
+        let target = DriveChainStop(
+            id: "ek-target",
+            title: "target",
+            place: "Target",
+            start: time(15),
+            end: time(16),
+            usesHome: false
+        )
+        let heart = DriveChainStop(
+            id: "ek-heart",
+            title: "Heart",
+            place: "H Mart",
+            start: time(16, 20),
+            end: time(17, 20),
+            usesHome: false
+        )
+        let needs = DriveChainLogic.mapsNeeds(
+            away: [target, heart],
+            estimates: DriveChainEstimates(),
+            includeFromHome: true,
+            includeToHome: true,
+            minHomeMinutes: 20,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertEqual(
+            Array(needs.prefix(3)),
+            [
+                .between(fromID: "ek-target", toID: "ek-heart"),
+                .fromHome(stopID: "ek-target"),
+                .toHome(stopID: "ek-heart"),
+            ]
+        )
+        XCTAssertGreaterThanOrEqual(CalendarTravelBackfill.liveDirectionsPerPass, needs.count)
+        XCTAssertTrue(needs.contains(.fromHome(stopID: "ek-heart")))
+        XCTAssertTrue(needs.contains(.toHome(stopID: "ek-target")))
+
+        let withoutHome = DriveChainLogic.mapsNeeds(
+            away: [target, heart],
+            estimates: DriveChainEstimates(),
+            includeFromHome: false,
+            includeToHome: false,
+            minHomeMinutes: 20,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertEqual(withoutHome, [.between(fromID: "ek-target", toID: "ek-heart")])
+
+        let tenHoursApart = DriveChainLogic.mapsNeeds(
+            away: [
+                DriveChainStop(
+                    id: "ek-class",
+                    title: "Class",
+                    place: "School",
+                    start: time(8),
+                    end: time(9),
+                    usesHome: false
+                ),
+                DriveChainStop(
+                    id: "ek-dinner",
+                    title: "Dinner",
+                    place: "Cafe",
+                    start: time(18),
+                    end: time(19),
+                    usesHome: false
+                ),
+            ],
+            estimates: DriveChainEstimates(),
+            includeFromHome: true,
+            includeToHome: true,
+            minHomeMinutes: 20,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertFalse(
+            tenHoursApart.contains { if case .between = $0 { return true }; return false },
+            "a 10-hour gap must not ask Maps for Drive to B from A"
+        )
+
+        let homeMinutesKnown = DriveChainLogic.mapsNeeds(
+            away: [target, heart],
+            estimates: DriveChainEstimates(
+                fromHome: ["ek-target": 21, "ek-heart": 21],
+                toHome: ["ek-target": 21, "ek-heart": 21]
+            ),
+            includeFromHome: true,
+            includeToHome: true
+        )
+        XCTAssertEqual(
+            homeMinutesKnown.first,
+            .between(fromID: "ek-target", toID: "ek-heart"),
+            "known Home minutes must not skip the A→B Maps request"
+        )
+
+        let oneExisting = DriveChainLogic.mapsNeeds(
+            away: [
+                DriveChainStop(
+                    id: "ek-apple-dentist",
+                    title: "Dentist",
+                    place: "Clinic",
+                    start: time(10),
+                    end: time(11),
+                    usesHome: false,
+                    padsInbound: false
+                )
+            ],
+            estimates: DriveChainEstimates(),
+            includeFromHome: true,
+            includeToHome: true
+        )
+        XCTAssertEqual(
+            oneExisting,
+            [.fromHome(stopID: "ek-apple-dentist"), .toHome(stopID: "ek-apple-dentist")],
+            "one existing Apple event must still ask Maps for Drive to and Drive home"
+        )
+    }
+
+    func testFirstDriveRefreshIsImmediateAndLaterPassesDebounce() {
+        XCTAssertEqual(DriveRefreshScheduler.delayNanoseconds(hasKickedOffDrives: false), 0)
+        XCTAssertEqual(
+            DriveRefreshScheduler.delayNanoseconds(hasKickedOffDrives: true),
+            1_500_000_000
+        )
+        XCTAssertGreaterThanOrEqual(CalendarTravelBackfill.liveDirectionsPerPass, 8)
+    }
+
+    func testExistingAppleEventGetsDriveToAndDriveHomeWithoutPadding() {
+        let dentist = DriveChainStop(
+            id: "ek-apple-dentist",
+            title: "Dentist",
+            place: "Stanford Hospital",
+            start: time(10),
+            end: time(11),
+            usesHome: false,
+            padsInbound: false
+        )
+        let plan = DriveChainLogic.plan(
+            stops: [dentist],
+            estimates: DriveChainEstimates(
+                fromHome: ["ek-apple-dentist": 18],
+                toHome: ["ek-apple-dentist": 19]
+            ),
+            minHomeMinutes: 20,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertEqual(plan.legs.map(\.kind), [.fromHome, .toHome])
+        XCTAssertEqual(plan.legs[0].title, ScedraString("Drive to Dentist"))
+        XCTAssertEqual(plan.legs[0].end, time(10), "official Apple Calendar start stays put")
+        XCTAssertEqual(plan.legs[0].start, time(9, 37))
+        XCTAssertEqual(plan.legs[1].title, ScedraString("Drive home"))
+        XCTAssertEqual(plan.legs[1].start, time(11), "official Apple Calendar end stays put")
+        XCTAssertEqual(plan.legs[1].end, time(11, 19))
+
+        let item = TodayItem(
+            id: "ek-apple-dentist",
+            title: "Dentist",
+            start: time(10),
+            end: time(11),
+            isAllDay: false,
+            location: "Stanford Hospital",
+            notes: "Added in Apple Calendar"
+        )
+        XCTAssertFalse(item.savedInfo.isScedraEvent)
+        XCTAssertFalse(
+            CalendarTravelBackfill.padsInbound(for: item),
+            "existing Apple events always get a Drive to sibling"
+        )
+
+        let inboundKey = DriveChainLogic.chainKey(from: nil, to: "ek-apple-dentist")
+        let homeKey = DriveChainLogic.chainKey(from: "ek-apple-dentist", to: nil)
+        let throttled = DriveChainLogic.plan(
+            stops: [dentist],
+            estimates: DriveChainEstimates(),
+            minHomeMinutes: 20,
+            existingIdentifiers: [
+                inboundKey: "ek-drive-to",
+                homeKey: "ek-drive-home",
+            ],
+            staleIdentifiers: ["ek-drive-to", "ek-drive-home"]
+        )
+        XCTAssertTrue(
+            throttled.removeIdentifiers.isEmpty,
+            "nil Maps must not delete the last good Drive to / Drive home on an existing Apple event"
+        )
+    }
+
+    func testExistingApplePairWritesDriveToBFromANotHomeWhenGapIsTight() {
+        let clinic = DriveChainStop(
+            id: "ek-apple-clinic",
+            title: "Dentist",
+            place: "Clinic",
+            start: time(10),
+            end: time(11),
+            usesHome: false,
+            padsInbound: false
+        )
+        let barn = DriveChainStop(
+            id: "ek-apple-barn",
+            title: "Riding",
+            place: "Westwind Community Barn",
+            start: time(11, 10),
+            end: time(12, 10),
+            usesHome: false,
+            padsInbound: false
+        )
+        let plan = DriveChainLogic.plan(
+            stops: [clinic, barn],
+            estimates: DriveChainEstimates(
+                fromHome: ["ek-apple-clinic": 18, "ek-apple-barn": 22],
+                toHome: ["ek-apple-clinic": 18, "ek-apple-barn": 22],
+                between: ["ek-apple-clinic|ek-apple-barn": 12]
+            ),
+            minHomeMinutes: 30,
+            leavingHomeBuffer: 5
+        )
+        XCTAssertEqual(plan.legs.map(\.kind), [.fromHome, .between, .toHome])
+        XCTAssertEqual(plan.legs[0].title, ScedraString("Drive to Dentist"))
+        XCTAssertEqual(plan.legs[1].title, ScedraString("Drive to Riding from Dentist"))
+        XCTAssertEqual(plan.legs[2].title, ScedraString("Drive home"))
+        XCTAssertEqual(clinic.end, time(11))
+        XCTAssertEqual(barn.start, time(11, 10))
     }
 }

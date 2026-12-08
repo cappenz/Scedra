@@ -1076,4 +1076,239 @@ final class ScedraTaskTests: XCTestCase {
         XCTAssertFalse(TaskEditorSession.edit(draft).isNew)
         XCTAssertTrue(TaskEditorSession.edit(draft).showsCompletedToggle)
     }
+
+    // MARK: - Location lookup
+
+    func testTaskSearchQueryKeepsNamedAreaWhole() {
+        XCTAssertEqual(
+            TaskPlaceLookup.searchQuery(title: "Lunch", location: "mcdonalds menlo park"),
+            "mcdonalds menlo park"
+        )
+        XCTAssertFalse(
+            PlaceResolver.searchPlan(for: "mcdonalds menlo park").prefersNamedArea,
+            "no chain list — the whole phrase is the search"
+        )
+        XCTAssertTrue(PlaceResolver.searchPlan(for: "mcdonalds in menlo park").prefersNamedArea)
+    }
+
+    func testTaskSearchQuerySplitsTitleWordsOutOfLocation() {
+        XCTAssertEqual(
+            TaskPlaceLookup.searchQuery(
+                title: "Horse show",
+                location: "horse show westwind community barn"
+            ),
+            "westwind community barn"
+        )
+        XCTAssertEqual(
+            TaskPlaceLookup.searchQuery(
+                title: "Buy groceries",
+                location: "buy groceries at westwind community barn"
+            ),
+            "westwind community barn"
+        )
+    }
+
+    func testTaskSearchQueryUsesNotesAddressWhenLocationEmpty() {
+        let query = TaskPlaceLookup.searchQuery(
+            title: "Pickup",
+            location: "",
+            notes: "Meet at 27210 Altamont Rd, Los Altos Hills"
+        )
+        XCTAssertTrue(query.contains("27210"), query)
+        XCTAssertTrue(query.localizedCaseInsensitiveContains("altamont"), query)
+    }
+
+    func testHomeworkWithoutLocationDoesNotNeedRetry() {
+        let homework = ScedraTask(title: "Finish chemistry homework")
+        XCTAssertFalse(TaskPlaceLookup.needsRetry(homework))
+        let call = ScedraTask(title: "Call dentist")
+        XCTAssertFalse(TaskPlaceLookup.needsRetry(call), "a phone call is not a dentist office")
+    }
+
+    func testGroceryLocationNeedsRetryUntilPinned() {
+        var task = ScedraTask(
+            title: "Buy groceries",
+            location: "grocery",
+            requiresTravel: true
+        )
+        XCTAssertTrue(TaskPlaceLookup.needsRetry(task))
+        XCTAssertFalse(TravelEstimator.shouldEstimate(for: task))
+        task.locationLatitude = 37.44
+        task.locationLongitude = -122.14
+        XCTAssertFalse(TaskPlaceLookup.needsRetry(task))
+        XCTAssertTrue(TravelEstimator.shouldEstimate(for: task))
+    }
+
+    func testApplyResolvedPlaceSticksDisplayLineAndPin() {
+        var task = ScedraTask(title: "Riding", location: "westwind community barn")
+        let place = ResolvedPlace(
+            name: "Westwind Community Barn",
+            address: "27210 Altamont Rd, Los Altos Hills",
+            latitude: 37.3576,
+            longitude: -122.1503
+        )
+        TaskPlaceLookup.apply(place, to: &task)
+        XCTAssertEqual(task.location, "Westwind Community Barn · 27210 Altamont Rd, Los Altos Hills")
+        XCTAssertEqual(task.locationLatitude ?? 0, 37.3576, accuracy: 0.0001)
+        XCTAssertEqual(task.locationLongitude ?? 0, -122.1503, accuracy: 0.0001)
+        XCTAssertTrue(task.hasPinnedPlace)
+    }
+
+    func testStoreRoundTripKeepsTaskPin() throws {
+        let suite = "scedra.tasks.place-pin"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            return XCTFail("could not create isolated defaults")
+        }
+        defaults.removePersistentDomain(forName: suite)
+
+        let task = ScedraTask(
+            title: "Buy groceries",
+            location: "Safeway · 123 Main",
+            locationLatitude: 37.44,
+            locationLongitude: -122.14,
+            requiresTravel: true
+        )
+        let store = UserDefaultsTaskStore(defaults: defaults)
+        store.save([task])
+        let loaded = store.load()
+        XCTAssertEqual(loaded[0].location, "Safeway · 123 Main")
+        XCTAssertEqual(loaded[0].locationLatitude, 37.44)
+        XCTAssertEqual(loaded[0].locationLongitude, -122.14)
+        XCTAssertTrue(loaded[0].hasPinnedPlace)
+    }
+
+    func testOldTaskJSONWithoutPinStillLoads() throws {
+        let json = """
+        [{"allowedOverlaps":[],"category":"","createdAt":"2026-06-10T16:00:00Z","estimatedDurationMinutes":30,"id":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","isCompleted":false,"location":"grocery","notes":"","requiresTravel":true,"title":"Buy groceries","updatedAt":"2026-06-10T16:00:00Z"}]
+        """
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let loaded = try UserDefaultsTaskStore.decoder.decode([ScedraTask].self, from: data)
+        XCTAssertEqual(loaded[0].location, "grocery")
+        XCTAssertNil(loaded[0].locationLatitude)
+        XCTAssertTrue(TaskPlaceLookup.needsRetry(loaded[0]))
+    }
+
+    @MainActor
+    func testUnresolvedTaskLocationRetryAppliesPinWithoutMapsGuess() async {
+        PlaceMemory.resetForTests()
+        defer { PlaceMemory.resetForTests() }
+
+        let repository = TaskRepository(store: MemoryTaskStore())
+        repository.upsert(ScedraTask(
+            title: "Buy groceries",
+            location: "grocery",
+            requiresTravel: true
+        ))
+        let place = ResolvedPlace(
+            name: "Safeway",
+            address: "123 Main",
+            latitude: 37.44,
+            longitude: -122.14
+        )
+        await repository.resolveUnresolvedPlaces { task in
+            await TaskPlaceLookup.resolve(task, maps: { query in
+                XCTAssertEqual(query, "grocery")
+                return place
+            })
+        }
+        let saved = repository.openTasks[0]
+        XCTAssertEqual(saved.location, "Safeway · 123 Main")
+        XCTAssertEqual(saved.locationLatitude ?? 0, 37.44, accuracy: 0.0001)
+        XCTAssertFalse(TaskPlaceLookup.needsRetry(saved))
+    }
+
+    @MainActor
+    func testResolvedPlaceRetryUpdatesPlacedCalendarLocation() async {
+        PlaceMemory.resetForTests()
+        defer { PlaceMemory.resetForTests() }
+
+        let writer = MemoryTaskCalendarWriter()
+        let repository = TaskRepository(store: MemoryTaskStore())
+        let task = ScedraTask(
+            title: "Buy groceries",
+            estimatedDurationMinutes: 30,
+            location: "grocery",
+            requiresTravel: true
+        )
+        await repository.placeAndSave(task, writer: writer, busy: [], now: time(9), scheduler: scheduler)
+        XCTAssertEqual(writer.upserts.last?.location, "grocery")
+
+        let place = ResolvedPlace(
+            name: "Safeway",
+            address: "123 Main",
+            latitude: 37.44,
+            longitude: -122.14
+        )
+        await repository.resolveUnresolvedPlaces(writer: writer) { task in
+            await TaskPlaceLookup.resolve(task, maps: { _ in place })
+        }
+        XCTAssertEqual(writer.upserts.last?.location, "Safeway · 123 Main")
+        XCTAssertEqual(repository.openTasks[0].location, "Safeway · 123 Main")
+    }
+
+    func testRememberedDentistFillsEmptyTaskLocation() async {
+        PlaceMemory.resetForTests()
+        defer { PlaceMemory.resetForTests() }
+        PlaceMemory.remember(
+            title: "dentist",
+            location: "Stanford Hospital · 300 Pasteur Dr",
+            latitude: 37.43,
+            longitude: -122.17
+        )
+        let task = ScedraTask(title: "dentist", location: "")
+        XCTAssertTrue(TaskPlaceLookup.needsRetry(task))
+        let resolved = await TaskPlaceLookup.resolve(task, maps: { _ in
+            XCTFail("memory should fill the pin without Maps")
+            return nil
+        })
+        XCTAssertEqual(resolved.location, "Stanford Hospital · 300 Pasteur Dr")
+        XCTAssertEqual(resolved.locationLatitude, 37.43)
+    }
+
+    func testPinlessMemoryDoesNotBlockMapsRetry() async throws {
+        PlaceMemory.resetForTests()
+        defer { PlaceMemory.resetForTests() }
+
+        let pinless = RememberedPlace(location: "Stanford Hospital", latitude: nil, longitude: nil)
+        let data = try JSONEncoder().encode(["dentist": pinless])
+        PlaceMemory.defaults.set(data, forKey: PlaceMemory.storageKey)
+
+        let task = ScedraTask(title: "dentist", location: "dentist")
+        var mapsCalls = 0
+        let resolved = await TaskPlaceLookup.resolve(task, maps: { _ in
+            mapsCalls += 1
+            return ResolvedPlace(
+                name: "Stanford Hospital",
+                address: "300 Pasteur Dr",
+                latitude: 37.43,
+                longitude: -122.17
+            )
+        })
+        XCTAssertEqual(mapsCalls, 1, "pinless memory must not skip Maps")
+        XCTAssertEqual(resolved.locationLatitude, 37.43)
+        XCTAssertTrue(resolved.hasPinnedPlace)
+    }
+
+    func testPinlessSavedPlaceDoesNotBlockMapsRetry() async {
+        let task = ScedraTask(title: "School pickup", location: "school")
+        var mapsCalls = 0
+        let resolved = await TaskPlaceLookup.resolve(
+            task,
+            savedPlace: { _ in
+                ResolvedPlace(name: "School", address: "100 Example Ave", latitude: nil, longitude: nil)
+            },
+            maps: { _ in
+                mapsCalls += 1
+                return ResolvedPlace(
+                    name: "School",
+                    address: "100 Example Ave",
+                    latitude: 37.44,
+                    longitude: -122.14
+                )
+            }
+        )
+        XCTAssertEqual(mapsCalls, 1, "a Settings place without a pin must still ask Maps")
+        XCTAssertEqual(resolved.locationLatitude ?? 0, 37.44, accuracy: 0.0001)
+        XCTAssertTrue(resolved.hasPinnedPlace)
+    }
 }
