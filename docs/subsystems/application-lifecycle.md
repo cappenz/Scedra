@@ -77,7 +77,7 @@ No network at launch except PostHog when already allowed. Notification auth is r
 
 ## Limitations
 
-- `permission_result` analytics API exists but is not yet called from lifecycle / permission prompts (see [../future/richer-permissions-analytics.md](../future/richer-permissions-analytics.md)).
+- Notification auth (deferred after first paint) emits `permission_result` when the user answers; location / mic / speech / camera / photos analytics wiring is still incomplete ([../future/richer-permissions-analytics.md](../future/richer-permissions-analytics.md)).
 - Camera usage description is not listed in `INFOPLIST_KEY_*` today; photo path uses the photo library picker (`NSPhotoLibraryUsageDescription`).
 
 ## Testing

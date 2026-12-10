@@ -122,16 +122,56 @@ Never sent: titles, queries, transcripts, coordinates, emails, `$set` / `$set_on
 
 `#if DEBUG` → `log.debug` via `diagnose(_:)`. Useful breadcrumbs: SDK started, capture lines with sanitized props, debounce, startSession. Not present in Release builds.
 
-## Verification steps
+## Activation and retention funnels (PostHog)
+
+Build these in PostHog → **Product analytics** → **Funnels** (or Insights → Funnel). Filter `environment = production` for App Store builds; use `development` for DEBUG device builds.
+
+### Activation (first-session value)
+
+Ordered steps (same `$session_id` optional; usually **unique users** / installation id):
+
+1. `app_opened` where `is_returning = false` (first open after consent)
+2. `onboarding_started` (optional — skip if measuring power users who reopen later)
+3. `onboarding_step_completed` where `step = home` **or** `onboarding_step_skipped` where `step = home`
+4. `scheduling_started`
+5. `event_created` where `is_first = true` **or** `first_event_created`
+6. Optional: `task_created`
+
+Breakdown ideas: `launch_kind`, `input_method` on scheduling/event steps.
+
+### Retention / returning engagement
+
+- **Day-N retention:** users with `app_opened` + `is_returning = true` in a window after first `app_opened`.
+- **Warm vs cold:** break down `app_opened` by `launch_kind` (`cold` process start / allow; `warm` scene active).
+- **Habit loop:** `app_opened` → `feature_used` (`calendar_tab` or `tasks_tab`) → `event_created` or `task_completed` within 7 days.
+
+Do not put free-text calendar content in funnel filters — those properties are never sent.
+
+## Manual check on a physical iPhone (Activity + Sessions)
+
+Use a **DEBUG** build so console breadcrumbs appear, and keep analytics **allowed** for the check.
+
+1. Delete Scedra from the phone (clears consent + PostHog queue) or clear `scedra.analytics.*` via a debug wipe if you have one.
+2. Install/run from Xcode on the device. When the consent sheet appears, tap **Yes, allow**.
+3. In Xcode console, filter subsystem `appenz.Scedra` / category `analytics`. Confirm `sdk started`, `startSession` (or ensureSession path), and `capture app_opened` with `launch_kind=cold` / `is_returning=false`.
+4. Complete or skip onboarding steps; Confirm one typed appointment (e.g. “dentist monday at 3”). Watch for `scheduling_*`, `event_created`, `first_event_created`.
+5. Background the app for ~5 seconds, foreground it. Expect `app_opened` with `launch_kind=warm` (2s debounce — don’t spam). Kill and relaunch for another cold open with `is_returning=true`.
+6. Open [PostHog](https://us.posthog.com) → your Scedra project → **Activity**. Filter recent events by your install (copy ID from Settings → Privacy → Copy analytics ID). Confirm the same event names appear within a minute (`flushAt = 1`).
+7. Open **Sessions**. You should see a session whose timeline includes those events. If Activity has events but Sessions is empty, `$session_id` was stripped — check `outgoingProperties` / `sessionKeys` (must keep `$session_id` and `$window_id`).
+8. Settings → Privacy → turn **Share analytics** off. Perform another Confirm; no new Activity rows should appear for that install. Turn it back on only if you need further checks.
+
+Keep `SCEDRA_LIVE_POSTHOG` unset for automated XCTest runs.
+
+## Verification steps (simulator / CI)
 
 1. Reset consent: delete app or clear `scedra.analytics.*` keys.
 2. Launch → consent sheet → **Yes, allow**.
 3. DEBUG console: `sdk started`, `capture app_opened`, session start.
 4. Capture → Confirm; confirm `scheduling_*` / `event_created` in console and PostHog Activity.
-5. In PostHog, open **Sessions** — events should share a `$session_id` (if Activity has events but Sessions is empty, sanitizer is stripping session keys).
+5. In PostHog, open **Sessions** — events should share a `$session_id`.
 6. Settings → turn off analytics → confirm no further captures; queue folders discarded.
 7. Unit: `ScedraAnalyticsTests` (allowlist, session key preservation, free-text rejection).
-8. Keep `SCEDRA_LIVE_POSTHOG` unset for automated tests.
+8. Release-behavior: `ScedraAnalyticsReleaseBehaviorTests` (in-process `URLProtocol`; no public network).
 
 ## Related
 

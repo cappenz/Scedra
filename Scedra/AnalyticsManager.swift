@@ -202,6 +202,33 @@ enum AnalyticsManager {
         }
     }
 
+    /// Test hook: flush queued captures without changing consent.
+    static func flushForTests() {
+        guard didStart else { return }
+        PostHogSDK.shared.flush()
+    }
+
+    /// Test hook: close the shared SDK and clear process-local flags so `start()`
+    /// can bind a gated `URLSessionConfiguration`. The app host may already have
+    /// called `startIfAllowed()` with the ungated session.
+    static func resetSDKForTests() {
+        lock.lock()
+        let started = didStart
+        didStart = false
+        schedulingStartedAt = nil
+        schedulingMethod = "other"
+        lastCalendarAccess = nil
+        lastPermissionKey = nil
+        didNoteOnboardingStart = false
+        didNoteOnboardingFinish = false
+        lastAppOpen = .distantPast
+        lastStepEventKey = nil
+        lock.unlock()
+        if started {
+            PostHogSDK.shared.close()
+        }
+    }
+
     /// - Parameter kind: `cold` for process start / consent allow; `warm` for scene resume.
     static func appOpened(kind: String = "warm") {
         guard isEnabled, didStart else { return }

@@ -63,13 +63,15 @@ Process-local: `didStart`, scheduling timer/method, debounced app open, onboardi
 
 - Unlisted event names dropped in beforeSend.
 - Free-text property values coerced to fallback tokens (`unknown`, `other`, …).
-- `app_opened` debounced (<2s).
-- `permission_result` API exists but has **no production call sites yet**.
+- `app_opened` debounced (<2s) so cold + warm opens are not double-counted in the same second.
+- `permission_result` is emitted for **notifications** from `HomeGapNotifier` / `LeaveToNavigateNotifier`; other `access` tokens are reserved (see [../future/richer-permissions-analytics.md](../future/richer-permissions-analytics.md)).
 - Many `feature_used` allowlist tokens are unused beyond `calendar_tab` / `tasks_tab`.
 
 ## Privacy
 
-Matches in-app policy and `privacy.html`: usage + basic device fields (`$os`, `$os_name`, `$os_version`, `$app_version`, `$app_build`, `$device_type`). Installation id is not a name but is not fully anonymous. Deletion: copy ID → email charlotte@appenzeller.net. `PrivacyInfo.xcprivacy` declares no tracking domains / collected data types (analytics is optional product usage; tracking flag false).
+Matches in-app policy and `privacy.html`: usage + basic device fields (`$os`, `$os_name`, `$os_version`, `$app_version`, `$app_build`, `$device_type`). Installation id is not a name but is not fully anonymous. Deletion: copy ID → email charlotte@appenzeller.net.
+
+**App Store / PrivacyInfo gap (current vs intended):** `PrivacyInfo.xcprivacy` still has an empty `NSPrivacyCollectedDataTypes` array and `NSPrivacyTracking` false. That matches “not used for tracking ads,” but App Store Connect privacy disclosures should still list optional Product Interaction / Device ID-style analytics collected only after consent and linked to the user’s install via PostHog’s installation identifier. Update Connect labels (and consider declaring matching collected-data entries in the privacy manifest) before the next App Store release that ships PostHog — see [permissions-privacy.md](permissions-privacy.md). `privacy.html` already describes PostHog; no policy rewrite is required for `$session_id` / `$window_id` preservation (session grouping only; no new personal content).
 
 ## Limitations
 

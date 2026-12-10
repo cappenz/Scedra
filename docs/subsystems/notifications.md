@@ -84,7 +84,7 @@ Notification title/body can include destination names and bring-list items. User
 
 ## Limitations
 
-No rich notification images. No server-side scheduling. `permission_result` for notifications is not yet emitted to PostHog.
+No rich notification images. No server-side scheduling. Notification auth outcomes emit `permission_result` (`access: notifications`) when consent allows analytics.
 
 ## Testing
 

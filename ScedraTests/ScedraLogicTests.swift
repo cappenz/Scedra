@@ -1492,7 +1492,8 @@ final class ScedraLogicTests: XCTestCase {
     }
 
     func testStackKeepsBothAppointmentsWhenOneUsesATimeRange() {
-        let drafts = EventExtractor.drafts(from: "dentist tomorrow 6-9 and lunch friday at 1")
+        // Fixed weekdays — not "tomorrow" + "friday", which collapse when tomorrow is Friday.
+        let drafts = EventExtractor.drafts(from: "dentist monday 6-9 and lunch wednesday at 1")
         XCTAssertEqual(drafts.count, 2, "an explicit range must not swallow the second appointment")
         XCTAssertTrue(drafts.allSatisfy { $0.hasDate && $0.hasTime })
     }

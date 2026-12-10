@@ -326,6 +326,10 @@ final class ScedraAnalyticsReleaseBehaviorTests: XCTestCase {
         super.setUp()
         suiteName = "scedra.analytics.release.\(UUID().uuidString)"
         previousDefaults = AnalyticsManager.defaults
+        // App host may already have started PostHog from standard defaults; close
+        // it so this test can re-setup with the in-process traffic gate.
+        AnalyticsManager.resetSDKForTests()
+        URLProtocol.registerClass(AnalyticsTrafficGate.self)
         let suite = UserDefaults(suiteName: suiteName)!
         suite.removePersistentDomain(forName: suiteName)
         AnalyticsManager.defaults = suite
@@ -340,11 +344,17 @@ final class ScedraAnalyticsReleaseBehaviorTests: XCTestCase {
 
     override func tearDown() {
         AnalyticsManager.setEnabled(false)
+        AnalyticsManager.resetSDKForTests()
         AnalyticsManager.sessionConfiguration = nil
+        URLProtocol.unregisterClass(AnalyticsTrafficGate.self)
         if let previousDefaults {
             AnalyticsManager.defaults = previousDefaults
         }
         UserDefaults().removePersistentDomain(forName: suiteName)
+        AnalyticsTrafficGate.lock.lock()
+        AnalyticsTrafficGate.offline = true
+        AnalyticsTrafficGate.attempts = []
+        AnalyticsTrafficGate.lock.unlock()
         super.tearDown()
     }
 
@@ -367,33 +377,64 @@ final class ScedraAnalyticsReleaseBehaviorTests: XCTestCase {
 
         AnalyticsManager.setEnabled(true)
         let identifier = try waitForInstallationID()
-        AnalyticsManager.taskCreated()
+        let root = storageRoot()
 
-        let queued = expectation(description: "offline batch attempt")
+        // The app host may flush app_opened / permission events first. Let that
+        // offline flush fail and settle so the next flush is not "Already flushing".
+        waitSeconds(2)
+        AnalyticsTrafficGate.lock.lock()
+        let hostBatches = AnalyticsTrafficGate.attempts
+        AnalyticsTrafficGate.attempts = []
+        AnalyticsTrafficGate.lock.unlock()
+        let hostHadGeoIP = hostBatches.contains {
+            $0.url.contains("/batch") && $0.body.contains("\"$geoip_disable\":true")
+        }
+        let hostHadSession = hostBatches.contains {
+            $0.url.contains("/batch") && $0.body.contains("$session_id")
+        }
+
+        AnalyticsManager.taskCreated()
+        AnalyticsManager.flushForTests()
+
+        let queued = expectation(description: "offline task_created queued")
         let started = Date()
-        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
             AnalyticsTrafficGate.lock.lock()
-            let sawBatch = AnalyticsTrafficGate.attempts.contains { $0.url.contains("/batch") && !$0.accepted }
+            let sawTaskBatch = AnalyticsTrafficGate.attempts.contains {
+                $0.url.contains("/batch") && !$0.accepted && $0.body.contains("task_created")
+            }
             AnalyticsTrafficGate.lock.unlock()
-            if sawBatch || Date().timeIntervalSince(started) > 8 {
+            let onDisk = self.queueContains("task_created", under: root)
+            if sawTaskBatch || onDisk || Date().timeIntervalSince(started) > 20 {
                 timer.invalidate()
                 queued.fulfill()
             }
         }
-        wait(for: [queued], timeout: 10)
+        wait(for: [queued], timeout: 25)
+        // One more flush after the first offline failure's backoff window.
+        waitSeconds(1.2)
+        AnalyticsManager.flushForTests()
+        waitSeconds(1.0)
+
         AnalyticsTrafficGate.lock.lock()
         let snapshot = AnalyticsTrafficGate.attempts
         AnalyticsTrafficGate.lock.unlock()
-        let failedBatch = snapshot.contains { $0.url.contains("/batch") && !$0.accepted && $0.body.contains("task_created") }
-        let disabledGeoIP = snapshot.contains {
-            $0.url.contains("/batch") && !$0.accepted && $0.body.contains("\"$geoip_disable\":true")
+        let failedTaskBatch = snapshot.contains {
+            $0.url.contains("/batch") && !$0.accepted && $0.body.contains("task_created")
         }
+        let geoipSeen = hostHadGeoIP || snapshot.contains {
+            $0.url.contains("/batch") && $0.body.contains("\"$geoip_disable\":true")
+        }
+        let sessionSeen = hostHadSession || snapshot.contains {
+            $0.url.contains("/batch") && $0.body.contains("$session_id")
+        }
+
         XCTAssertTrue(
-            failedBatch,
-            "The offline task_created event never reached the queue send path. Attempts: \(snapshot.map { "\($0.url) accepted=\($0.accepted) bytes=\($0.body.count)" })"
+            failedTaskBatch || queueContains("task_created", under: root),
+            "task_created never reached the offline queue or a failed batch send"
         )
-        XCTAssertTrue(disabledGeoIP, "The outgoing batch did not set $geoip_disable")
-        let root = storageRoot()
+        XCTAssertTrue(geoipSeen, "An outgoing batch must set $geoip_disable")
+        XCTAssertTrue(sessionSeen, "An outgoing batch must keep $session_id for PostHog Sessions")
         XCTAssertEqual(AnalyticsManager.installationIdentifier(in: root), identifier)
         XCTAssertTrue(queueContains("task_created", under: root))
 
@@ -402,24 +443,25 @@ final class ScedraAnalyticsReleaseBehaviorTests: XCTestCase {
         XCTAssertEqual(AnalyticsManager.installationIdentifier(in: root), identifier)
         XCTAssertFalse(queueContains("task_created", under: root))
 
-        // Let the failed send's one-second retry pause expire, then the 30-second
-        // queue timer. Opting back in also asks the SDK to flush immediately.
+        // Let the failed send's retry pause expire. Opting back in must not
+        // resurrect the discarded offline task_created payload.
         waitSeconds(2)
         AnalyticsTrafficGate.lock.lock()
         AnalyticsTrafficGate.offline = false
+        AnalyticsTrafficGate.attempts = []
         AnalyticsTrafficGate.lock.unlock()
         AnalyticsManager.setEnabled(true)
         XCTAssertEqual(AnalyticsManager.existingInstallationIdentifier(), identifier)
         waitSeconds(35)
 
         AnalyticsTrafficGate.lock.lock()
-        let delivered = AnalyticsTrafficGate.attempts.filter {
-            $0.accepted && ($0.url.contains("/batch") || $0.body.contains("task_created"))
+        let deliveredTask = AnalyticsTrafficGate.attempts.filter {
+            $0.accepted && $0.body.contains("task_created")
         }
         AnalyticsTrafficGate.lock.unlock()
         XCTAssertTrue(
-            delivered.isEmpty,
-            "An event queued offline was sent after opt-out and opt-in: \(delivered.map(\.url))"
+            deliveredTask.isEmpty,
+            "An event queued offline was sent after opt-out and opt-in: \(deliveredTask.map(\.url))"
         )
         XCTAssertFalse(queueContains("task_created", under: root))
         XCTAssertEqual(AnalyticsManager.existingInstallationIdentifier(), identifier)

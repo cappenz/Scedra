@@ -45,7 +45,7 @@ The app asks when a feature needs permission. Declining analytics or notificatio
 
 ## Architecture
 
-Permissions are feature-scoped; there is no central permission manager type. Analytics records `calendar_permission_result` today; a generic `permission_result` helper exists but is unused (proposed wiring in [../future/richer-permissions-analytics.md](../future/richer-permissions-analytics.md)).
+Permissions are feature-scoped; there is no central permission manager type. Analytics records `calendar_permission_result` from calendar access and `permission_result` for notifications (`HomeGapNotifier` / `LeaveToNavigateNotifier`). Other `permission_result` / `feature_used` tokens remain proposed in [../future/richer-permissions-analytics.md](../future/richer-permissions-analytics.md).
 
 ## Key files / types
 
@@ -87,7 +87,15 @@ From code + `privacy.html`:
 
 ## Limitations
 
-Privacy nutrition labels / manifest may need updates if analytics data types should be declared differently for App Store Connect — currently the xcprivacy collected-data array is empty while optional PostHog exists behind consent; treat App Store declarations as a release checklist item.
+**Release checklist — App Store privacy disclosures vs code:**
+
+| Area | Current | Needed before App Store release with PostHog |
+|---|---|---|
+| `privacy.html` | Describes opt-in PostHog, no titles/places/transcripts, US host, deletion via analytics ID | Keep in sync; **no change required** for session-id preservation or onboarding/launch events added in this PR |
+| `PrivacyInfo.xcprivacy` | `NSPrivacyTracking` false; **empty** `NSPrivacyCollectedDataTypes` | Declare optional analytics-related collected data types that match Connect (e.g. Product Interaction, Device ID / installation id) with **linked to user** + **used for analytics** + **not used for tracking**, collected only after consent — or document why Connect answers differ from an empty manifest |
+| App Store Connect privacy answers | Must match shipping behavior | Yes to Product Interaction (usage events); Yes to Device ID (PostHog installation identifier); No to tracking; explain data not used for ads; note third party PostHog (US) |
+
+Do not set `NSPrivacyTracking` true unless advertising/tracking APIs are added.
 
 ## Testing
 
