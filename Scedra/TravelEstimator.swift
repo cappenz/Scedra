@@ -91,13 +91,19 @@ enum TravelEstimator {
 
     static var loadingMessage: String { ScedraString("Asking Maps for drive time…") }
     static var noOriginMessage: String { ScedraString("Set Home in Settings for drive time") }
-    static var noPinMessage: String { ScedraString("Couldn’t pin this place") }
-    static var noRouteMessage: String { ScedraString("No drive time from Maps") }
+    static var noLocationMessage: String { ScedraString("No location — no drive time added") }
+    static var noPinMessage: String { ScedraString("Couldn’t find that place — no drive time added") }
+    static var noRouteMessage: String { ScedraString("Maps didn’t return a drive time — nothing added") }
     static var missingReturnMessage: String { ScedraString("couldn't get a drive back") }
 
     /// Drive time is part of the appointment whenever there is a place and a start.
     static func shouldEstimate(for draft: DraftEvent) -> Bool {
         draft.hasDisplayedDateAndTime && shouldEstimate(location: draft.locationToSave)
+    }
+
+    /// Tasks estimate once a pin exists so scheduling can use drive/walk minutes.
+    static func shouldEstimate(for task: ScedraTask) -> Bool {
+        task.requiresTravel && task.hasPinnedPlace && shouldEstimate(location: task.location)
     }
 
     static func shouldEstimate(location: String) -> Bool {
@@ -421,10 +427,11 @@ enum TravelEstimator {
     }
 
     /// MKDirections reports seconds. There is no 60-minute default — 0 or garbage is "unknown".
-    static func minutesFromExpectedTravelTime(_ seconds: TimeInterval) -> Int? {
+    /// A 10-hour "drive" is a wrong pin, not a commute overlay.
+    nonisolated static func minutesFromExpectedTravelTime(_ seconds: TimeInterval) -> Int? {
         guard seconds.isFinite, seconds > 0 else { return nil }
         let minutes = Int((seconds / 60).rounded())
-        return minutes > 0 ? minutes : nil
+        return DriveChainLogic.isPlausibleMapsMinutes(minutes) ? minutes : nil
     }
 
     /// When she actually leaves: start − drive − leaving-home buffer − extra-before.
@@ -456,7 +463,7 @@ enum TravelEstimator {
     }
 
     /// Future leave-by / return-leave. Never "now" while the appointment is still ahead.
-    static func mapsDepartureDate(planned: Date, now: Date = Date()) -> Date {
+    nonisolated static func mapsDepartureDate(planned: Date, now: Date = Date()) -> Date {
         planned > now ? planned : now
     }
 
@@ -473,8 +480,14 @@ enum TravelEstimator {
         extraAfterMinutes: Int = 0
     ) async -> TravelEstimate? {
         let destination = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-        guard CLLocationCoordinate2DIsValid(destination) else { return nil }
-        guard CLLocationCoordinate2DIsValid(origin.coordinate) else { return nil }
+        let modeName = mode.rawValue
+        guard CLLocationCoordinate2DIsValid(destination),
+              CLLocationCoordinate2DIsValid(origin.coordinate) else {
+            AnalyticsManager.travelCalculationFailed(mode: modeName, category: "invalid", durationMs: 0)
+            return nil
+        }
+        let routeStarted = Date()
+        AnalyticsManager.travelCalculationStarted(mode: modeName)
 
         // First pass: leave-by without travel minutes (start − buffer − extra-before), not "now".
         let seedDeparture = outboundMapsDeparture(
@@ -491,7 +504,14 @@ enum TravelEstimator {
             to: destination,
             departingAt: seedDeparture,
             transportType: requested
-        ) else { return nil }
+        ) else {
+            AnalyticsManager.travelCalculationFailed(
+                mode: modeName,
+                category: "no_route",
+                durationMs: Int(Date().timeIntervalSince(routeStarted) * 1000)
+            )
+            return nil
+        }
 
         // Second pass: traffic / scheduled transit at the real leave-by.
         let leaveDeparture = outboundMapsDeparture(
@@ -510,6 +530,10 @@ enum TravelEstimator {
             travelMinutes = refined
         }
 
+        AnalyticsManager.travelCalculationCompleted(
+            mode: modeName,
+            durationMs: Int(Date().timeIntervalSince(routeStarted) * 1000)
+        )
         return estimate(
             minutes: travelMinutes,
             mode: mode,
@@ -596,7 +620,7 @@ enum TravelEstimator {
             to: destination,
             departingAt: departure,
             transportType: transportType
-        ) {
+        ), DriveChainLogic.isPlausibleMapsMinutes(cached) {
             return cached
         }
 
@@ -608,15 +632,14 @@ enum TravelEstimator {
                 transportType: transportType
             )
         }
-        if let minutes, minutes > 0 {
-            rememberMinutes(
-                from: origin,
-                to: destination,
-                departingAt: departure,
-                transportType: transportType,
-                minutes: minutes
-            )
-        }
+        guard let minutes, DriveChainLogic.isPlausibleMapsMinutes(minutes) else { return nil }
+        rememberMinutes(
+            from: origin,
+            to: destination,
+            departingAt: departure,
+            transportType: transportType,
+            minutes: minutes
+        )
         return minutes
     }
 
@@ -662,7 +685,33 @@ enum TravelEstimator {
         TravelMinutesCache.reset()
     }
 
-    private static func requestMapsMinutes(
+    private nonisolated static func requestMapsMinutes(
+        from origin: CLLocationCoordinate2D,
+        to destination: CLLocationCoordinate2D,
+        departingAt departure: Date,
+        transportType: MKDirectionsTransportType
+    ) async -> Int? {
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
+            let box = ContinuationBox(continuation)
+            let gate = ResumeOnce<Int?>()
+            let route = Task.detached {
+                let minutes = await TravelEstimator.calculateMapsMinutes(
+                    from: origin,
+                    to: destination,
+                    departingAt: departure,
+                    transportType: transportType
+                )
+                gate.resume(box.continuation, returning: minutes)
+            }
+            Task.detached {
+                try? await Task.sleep(for: .seconds(8))
+                route.cancel()
+                gate.resume(box.continuation, returning: nil)
+            }
+        }
+    }
+
+    private nonisolated static func calculateMapsMinutes(
         from origin: CLLocationCoordinate2D,
         to destination: CLLocationCoordinate2D,
         departingAt departure: Date,
@@ -675,7 +724,6 @@ enum TravelEstimator {
         request.requestsAlternateRoutes = false
         request.departureDate = mapsDepartureDate(planned: departure)
         request.arrivalDate = nil
-
         do {
             let response = try await MKDirections(request: request).calculate()
             guard let route = response.routes.first,
@@ -688,7 +736,7 @@ enum TravelEstimator {
     }
 
     /// Maps sometimes answers a transit request with a car route. That is drive time — reject it.
-    static func accepts(routeTransport actual: MKDirectionsTransportType, requested: MKDirectionsTransportType) -> Bool {
+    nonisolated static func accepts(routeTransport actual: MKDirectionsTransportType, requested: MKDirectionsTransportType) -> Bool {
         if requested == .any { return true }
         if requested == .automobile {
             return actual == .automobile || actual.contains(.automobile)
@@ -700,6 +748,29 @@ enum TravelEstimator {
             return actual == .walking || actual.contains(.walking)
         }
         return actual == requested
+    }
+}
+
+/// Lets a timeout and a route finish in either order without resuming twice.
+final class ContinuationBox<T>: @unchecked Sendable {
+    let continuation: CheckedContinuation<T, Never>
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+}
+
+final class ResumeOnce<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func resume(_ continuation: CheckedContinuation<T, Never>, returning value: T) {
+        lock.lock()
+        let first = !resumed
+        resumed = true
+        lock.unlock()
+        if first {
+            continuation.resume(returning: value)
+        }
     }
 }
 

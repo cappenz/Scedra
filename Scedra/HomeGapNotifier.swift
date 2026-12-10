@@ -14,7 +14,8 @@ enum HomeGapNotifier {
 
     static func requestAuthorization() async {
         let center = UNUserNotificationCenter.current()
-        _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        AnalyticsManager.permissionResult(access: "notifications", granted: granted)
     }
 
     /// Replace every pending home-gap reminder with these suggestions.
@@ -70,6 +71,28 @@ enum HomeGapNotifier {
 enum HomeGapNotificationPlanner {
     @MainActor
     static func refresh(using calendar: CalendarStore, now: Date = Date()) async {
+        await refreshDrives(using: calendar, now: now)
+        await refreshHomeGapOnly(using: calendar, now: now)
+        await LeaveToNavigatePlanner.refresh(using: calendar, now: now)
+    }
+
+    /// Drive siblings before home-gap Maps. Home-gap used to take the
+    /// 2-concurrent MKDirections gate and Apple's quota first, so a live
+    /// demo showed an empty calendar.
+    @MainActor
+    static func refreshDrives(using calendar: CalendarStore, now: Date = Date()) async {
+        let day = Calendar.current
+        let tomorrow = day.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(24 * 3600)
+        await CalendarTravelBackfill.refresh(
+            items: calendar.events(on: now)
+                + calendar.events(on: tomorrow)
+                + calendar.events(on: calendar.selectedDay),
+            using: calendar
+        )
+    }
+
+    @MainActor
+    static func refreshHomeGapOnly(using calendar: CalendarStore, now: Date = Date()) async {
         let day = Calendar.current
         let tomorrow = day.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(24 * 3600)
         let stops = (calendar.events(on: now) + calendar.events(on: tomorrow))
@@ -92,12 +115,5 @@ enum HomeGapNotificationPlanner {
             )
             await HomeGapNotifier.reschedule(suggestions, now: now)
         }
-        await CalendarTravelBackfill.refresh(
-            items: calendar.events(on: now)
-                + calendar.events(on: tomorrow)
-                + calendar.events(on: calendar.selectedDay),
-            using: calendar
-        )
-        await LeaveToNavigatePlanner.refresh(using: calendar, now: now)
     }
 }

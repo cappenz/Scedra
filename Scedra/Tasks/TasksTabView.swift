@@ -47,6 +47,7 @@ struct TasksTabView: View {
             .task {
                 await tasks.pruneCompleted(writer: calendar)
                 await tasks.reconcilePlacements(calendar: calendar)
+                tasks.scheduleUnresolvedPlaceRetry(writer: calendar)
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(60))
                     await tasks.pruneCompleted(writer: calendar)
@@ -270,6 +271,7 @@ struct TasksTabView: View {
             .padding(.vertical, 6)
             .contentShape(Rectangle())
             .onTapGesture {
+                AnalyticsManager.taskViewed()
                 editor = .edit(task)
             }
 

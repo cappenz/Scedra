@@ -397,7 +397,8 @@ struct CalendarTabView: View {
                 : [],
             onSelect: { selectedAppointment = SelectedAppointment(item: $0) },
             onDelete: { pendingDelete = $0 },
-            onShiftDay: { calendar.shiftSelectedDay(by: $0) }
+            onShiftDay: { calendar.shiftSelectedDay(by: $0) },
+            onRefresh: { await calendar.resync(day: calendar.selectedDay) }
         )
     }
 
@@ -444,6 +445,9 @@ struct EventDetailsSheet: View {
     @State private var editError: String?
     @State private var isSavingEdit = false
     @State private var isResolvingEditLocation = false
+    @State private var editPlaceOptions: [PlaceOption] = []
+    @State private var pickedEditPlace: ResolvedPlace?
+    @State private var keepTypedEditLocation = false
     @State private var editConflicts: [CalendarConflict] = []
     @FocusState private var editField: EditField?
 
@@ -622,6 +626,11 @@ struct EventDetailsSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             editTextField("Title", text: $editTitle, field: .title, prompt: "Title")
             editTextField("Location", text: $editLocation, field: .location, prompt: "Location (optional)")
+                .onChange(of: editLocation) { _, newValue in
+                    if pickedEditPlace?.displayLine != newValue {
+                        resetEditPlaceChoice()
+                    }
+                }
             if isResolvingEditLocation {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -630,6 +639,8 @@ struct EventDetailsSheet: View {
                 }
                 .font(.caption)
                 .foregroundStyle(ScedraTheme.purple)
+            } else if !editPlaceOptions.isEmpty {
+                editPlaceChoices
             }
             DatePicker("Date", selection: editDayBinding, displayedComponents: .date)
                 .tint(ScedraTheme.purple)
@@ -901,6 +912,77 @@ struct EventDetailsSheet: View {
         CalendarSaveGate.readyToSave(start: editStart, end: editEnd)
     }
 
+    private var editPlaceChoices: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(ScedraString("Which one did you mean?"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ScedraTheme.purple)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(editPlaceOptions) { option in
+                    Button {
+                        pickEditPlace(option.place)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(option.place.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ScedraTheme.deepPurple)
+                                if !option.place.address.isEmpty {
+                                    Text(option.place.address)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if let meters = option.meters {
+                                Text(Measurement(value: meters, unit: UnitLength.meters).formatted(
+                                    .measurement(width: .abbreviated, usage: .road, numberFormatStyle: .number.precision(.fractionLength(0...1)))
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(ScedraTheme.purple)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if option.id != editPlaceOptions.last?.id {
+                        Divider()
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .background(ScedraTheme.blush, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Button(ScedraString("Save as typed (no drive time)")) {
+                keepTypedEditLocation = true
+                editPlaceOptions = []
+                saveEdit()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ScedraTheme.purple)
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func pickEditPlace(_ place: ResolvedPlace) {
+        let query = editLocation.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            placeResolver.rememberChoice(place, for: query)
+        }
+        pickedEditPlace = place
+        editLocation = place.displayLine
+        editPlaceOptions = []
+        AnalyticsManager.locationOptionSelected()
+        saveEdit()
+    }
+
+    private func resetEditPlaceChoice() {
+        editPlaceOptions = []
+        pickedEditPlace = nil
+        keepTypedEditLocation = false
+    }
+
     private func beginEdit() {
         editTitle = displayed.title
         locationAtEditStart = displayed.placeLabel ?? ""
@@ -910,6 +992,7 @@ struct EventDetailsSheet: View {
         syncEditClockTexts()
         editError = nil
         isResolvingEditLocation = false
+        resetEditPlaceChoice()
         isEditing = true
         refreshEditConflicts()
     }
@@ -925,6 +1008,7 @@ struct EventDetailsSheet: View {
         editError = nil
         editConflicts = []
         isResolvingEditLocation = false
+        resetEditPlaceChoice()
         isSavingEdit = false
         isEditing = false
         editField = nil
@@ -968,16 +1052,33 @@ struct EventDetailsSheet: View {
                     latitude = nil
                     longitude = nil
                 } else if let query = resolvedLocation {
-                    isResolvingEditLocation = true
-                    if let place = await placeResolver.resolve(query) {
+                    var place: ResolvedPlace?
+                    if let picked = pickedEditPlace, picked.displayLine == query {
+                        place = picked
+                    } else if !keepTypedEditLocation {
+                        isResolvingEditLocation = true
+                        let found = await placeResolver.lookup(query)
+                        isResolvingEditLocation = false
+                        place = found.best
+                        let choices = found.options.filter { $0.place.hasUsablePin }
+                        if place == nil, !choices.isEmpty {
+                            editPlaceOptions = choices
+                            AnalyticsManager.locationOptionsPresented(count: choices.count)
+                            return
+                        }
+                    }
+                    if let place, place.hasUsablePin {
                         resolvedLocation = place.displayLine
                         editLocation = place.displayLine
                         latitude = place.latitude
                         longitude = place.longitude
+                    } else {
+                        latitude = nil
+                        longitude = nil
                     }
-                    isResolvingEditLocation = false
                 }
             }
+            resetEditPlaceChoice()
             do {
                 try await calendar.updateEventTimes(
                     displayed,

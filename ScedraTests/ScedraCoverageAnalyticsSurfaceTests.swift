@@ -68,10 +68,17 @@ final class ScedraCoverageAnalyticsSurfaceTests: XCTestCase {
         ])
         XCTAssertEqual(capped["options_count"] as? Int, 5)
         XCTAssertEqual(capped["mode"] as? String, "drive")
-        // Free-text categories are closed-set; unknown tokens collapse to "unknown".
-        XCTAssertEqual(capped["error_category"] as? String, "unknown")
+        // Listed categories stay; private keys are dropped.
+        XCTAssertEqual(capped["error_category"] as? String, "timeout")
         XCTAssertEqual(capped["kind"] as? String, "schedule_parse")
         XCTAssertNil(capped["query"])
+
+        let withSession = AnalyticsManager.outgoingProperties([
+            "$session_id": "abc",
+            "query": "secret"
+        ])
+        XCTAssertEqual(withSession["$session_id"] as? String, "abc")
+        XCTAssertNil(withSession["query"])
     }
 
     func testAllowThenDenyDoesNotFlushPrivateKeysThroughOutgoingProperties() {

@@ -39,7 +39,8 @@ nonisolated enum PhotoTextRecognizer {
             "Confirmed", "Address", "Parking",
             "Appointment Type", "Appointment Time", "Check-in Time",
             "Annual", "Physical", "Exam", "Peninsula", "Willow", "Menlo",
-            "Saturday", "Daily", "Grind", "Denver", "Elm", "coffee", "weekend"
+            "Saturday", "Daily", "Grind", "Denver", "Elm", "coffee", "weekend",
+            "Boba", "Guys", "Sidewalk", "Juice"
         ]
         if #available(iOS 16.0, *) {
             request.automaticallyDetectsLanguage = true

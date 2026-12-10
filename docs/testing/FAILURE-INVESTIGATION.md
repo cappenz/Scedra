@@ -1,8 +1,11 @@
-# Failure investigation (7 failing tests)
+# Failure investigation (remaining known failures)
 
-Investigation only. No production or test code was changed for this document. Baseline run: [`SUMMARY.md`](SUMMARY.md) (477 executed, 7 unique failures, 11 assertion failures).
+Baseline historical run: [`SUMMARY.md`](SUMMARY.md). The outdated `connectingDriveWindow` / `hopAfter` expectation (**#1 below**) was **fixed in tests only** on `main` / PR #3 and is no longer a known failure. The other six remain **genuine** product/catalog bugs — see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md). Do not skip or weaken them.
 
-Branch: `cursor/privacy-policy`. Last committed touch of the drive/OCR areas: `41ec3f4` (“upadated alot and added a walkthrough”). Several failure-related edits are **uncommitted working-tree** changes relative to `HEAD` (`7fd8f4e`), including the `connectingDriveWindow` / `hopAfter` split, drive-chain `plan` fallthrough, and the new `PlaceSearch.swift` PlacePicker.
+Also resolved on the onboarding/docs branch (not listed as known issues):
+
+- `ScedraAnalyticsReleaseBehaviorTests` flake — wait was succeeding on the probe `/batch` before `task_created` flushed; fixed by clearing probe attempts and waiting for `task_created` specifically.
+- `testStackKeepsBothAppointmentsWhenOneUsesATimeRange` — “tomorrow” + “friday” collapsed when tomorrow was Friday; fixed to use `monday` + `wednesday`.
 
 ---
 
@@ -10,15 +13,15 @@ Branch: `cursor/privacy-policy`. Last committed touch of the drive/OCR areas: `4
 
 | # | Test | Classification | Production intentional? | Recommended fix (needs approval for production) |
 |---|---|---|---|---|
-| 1 | `testConnectingDriveWindowEqualCutMath` | **Outdated test** | Yes — straddle vs hop split | **Test-only**: expect `nil` from `connectingDriveWindow` when drive fits; assert `hopAfter` |
+| 1 | `testConnectingDriveWindowEqualCutMath` | **Outdated test — fixed** | Yes — straddle vs hop split | Done (test-only): `connectingDriveWindow` nil when drive fits; assert `hopAfter` |
 | 2 | `testZeroGapReplanRemovesStaleHomeLegsAndKeepsThrottleSibling` | **Genuine app bug** | Keep policy yes; zero-gap home fallthrough no | **Production**: do not write mid-pair home legs when between is still required |
 | 3 | `testMessyPortalRecognizedLinesBecomeReadableTranscriptAndExamTitle` | **Genuine display bug** (parsing OK) | Partially — light display cleanup was intentional; glued blob unreadability is collateral | **Production**: restore lineation (not word-repair) in `readablePhotoTranscript` |
 | 4 | `testGluedIMessageRecognizedLinesBecomeReadableTranscript` | **Genuine display bug** (parsing OK) | Same as #3 | **Production**: light chat/portal unglue for display, or show normalized text in Review |
-| 5 | `testStringCatalogCoversPhoneLanguages` | **Genuine incompleteness** | No — sibling strings in the same diff are fully localized | **Catalog-only**: fill `en/fr/es/de` for 28 keys in `Localizable.xcstrings` |
+| 5 | `testStringCatalogCoversPhoneLanguages` | **Genuine incompleteness** | No — sibling strings in the same diff are fully localized | **Catalog-only**: fill `en/fr/es/de` for incomplete keys in `Localizable.xcstrings` |
 | 6 | `testNamedTownBeatsACloserWrongCity` | **Genuine app bug** | No — contradicts “honor named city” comments | **Production**: fix `satisfiesArea` (no 12 km override when city is known and wrong) |
 | 7 | `testPickerCasesSeenInLiveAppleMapsResults` | **Genuine app bugs** (WIP PlacePicker) | Tests encode intended picker behavior; scoring does not meet them | **Production**: fix `isOneBusiness`, one-word `byName` gate, parking preference |
 
-**Not environmental.** All seven failed deterministically on the isolated simulator. Network and calendar permissions were available (`ScedraPlaceNetworkTests` and `ScedraDriveChainStoreTests` passed).
+**Not environmental.** The six remaining failures fail deterministically. Network and calendar permissions were available when investigated (`ScedraPlaceNetworkTests` and `ScedraDriveChainStoreTests` passed).
 
 ---
 

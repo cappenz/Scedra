@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreLocation
+import os
 import SwiftUI
 import UIKit
 
@@ -25,6 +26,106 @@ enum TravelState: Equatable {
     case unavailable(String)
 }
 
+/// Details that change which route Confirm is allowed to save.
+struct ConfirmRouteSignature: Equatable {
+    var place: String
+    var latitude: Double?
+    var longitude: Double?
+    var arrival: Date
+    var end: Date
+    var mode: TravelMode
+    var extraBefore: Int
+    var extraAfter: Int
+    var buffer: Int
+    var placement: String
+    var origin: String
+}
+
+enum ConfirmTravelChoice: Equatable {
+    /// No place, or she explicitly chose to save with no travel time.
+    case proceedWithout
+    /// A Maps estimate that still matches the details she confirmed.
+    case proceed(TravelEstimate)
+    /// Do not save yet. She can retry or save without travel time.
+    case ask(String)
+}
+
+/// What Confirm waits on before the spinner ends.
+enum ConfirmWork: Equatable {
+    case route
+    case appointment
+    case driveBlocks(Int)
+    case refresh
+    /// Full-day Maps rebuild. This is what made Confirm slower.
+    case dayReconcile
+}
+
+enum ConfirmSchedule {
+    static func steps(travelRequested: Bool, routeReady: Bool, driveBlockCount: Int) -> [ConfirmWork] {
+        var steps: [ConfirmWork] = []
+        if travelRequested && !routeReady {
+            steps.append(.route)
+        }
+        steps.append(.appointment)
+        if travelRequested, driveBlockCount > 0 {
+            steps.append(.driveBlocks(driveBlockCount))
+        }
+        steps.append(.refresh)
+        return steps
+    }
+}
+
+struct ConfirmTimings: Equatable {
+    var locationLookupMs = 0
+    var routeCalculationMs = 0
+    var routeReused = false
+    var appointmentWriteMs = 0
+    var driveWriteMs = 0
+    var refreshAfterWriteMs = 0
+    var spinnerAfterWriteMs = 0
+}
+
+/// Darkens while the finger is down, and stays dark if saving is still going.
+/// The save itself is not delayed.
+private struct ConfirmButtonStyle: ButtonStyle {
+    var isSaving: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed || isSaving
+        configuration.label
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .background(ScedraTheme.purple, in: Capsule())
+            .overlay {
+                Capsule().fill(Color.black.opacity(pressed ? 0.22 : 0))
+            }
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
+/// Confirm's travel decision. A missing or stale route never becomes a save.
+enum ConfirmTravelGate {
+    static let waitLimit = Duration.seconds(6)
+
+    static func choose(
+        needsTravel: Bool,
+        allowMissing: Bool,
+        estimate: TravelEstimate?,
+        estimateMatches: Bool,
+        failure: String?,
+        stillWorking: Bool,
+        timedOut: Bool
+    ) -> ConfirmTravelChoice? {
+        if !needsTravel || allowMissing { return .proceedWithout }
+        if let estimate, estimateMatches, DriveChainLogic.isPlausibleMapsMinutes(estimate.minutes) {
+            return .proceed(estimate)
+        }
+        if stillWorking && !timedOut { return nil }
+        return .ask(failure ?? ScedraString("Maps didn’t return a travel time."))
+    }
+}
+
 struct ReviewView: View {
     @Binding var drafts: [DraftEvent]
     var calendar: CalendarStore
@@ -34,15 +135,27 @@ struct ReviewView: View {
     @Environment(OnboardingGuide.self) private var onboarding
     @AppStorage(UserProfile.homeGapKey) private var homeGap = UserProfile.defaultHomeGapMinutes
     @AppStorage(UserProfile.searchFromKey) private var searchFromRaw = PlaceSearchFrom.currentLocation.rawValue
-    @AppStorage(UserProfile.driveTimePlacementKey) private var driveTimePlacementRaw = DriveTimePlacement.partOfEvent.rawValue
+    @AppStorage(UserProfile.driveTimePlacementKey) private var driveTimePlacementRaw = DriveTimePlacement.separateEvent.rawValue
     @State private var index = 0
     @State private var errorMessage: String?
     @State private var isSaving = false
+    @State private var saveStatus = ""
+    @State private var travelPrompt: String?
+    @State private var savedEventID: String?
+    @State private var confirmTask: Task<Void, Never>?
+    @State private var travelRouteSignature: ConfirmRouteSignature?
+    @State private var travelGeneration = 0
+    @State private var travelInFlight = false
+    @State private var locationLookupMs = 0
+    @State private var routeCalculationMs = 0
     @State private var showOriginal = false
     @State private var speaker = Speaker()
     @State private var placeResolver = PlaceResolver()
     @State private var isResolvingLocation = false
     @State private var locationNote: String?
+    @State private var placeOptions: [PlaceOption] = []
+    @State private var showsPlaceOptions = false
+    @State private var isLoadingPlaceOptions = false
     @State private var resolveTask: Task<Void, Never>?
     @State private var conflicts: [CalendarConflict] = []
     @State private var travel: TravelState = .idle
@@ -87,6 +200,7 @@ struct ReviewView: View {
                 .scrollDisabled(false)
                 .scrollDismissesKeyboard(.immediately)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(!isSaving)
             }
         }
         .scedraDismissesKeyboard($focusedField)
@@ -98,6 +212,8 @@ struct ReviewView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             confirmFooter
         }
+        .interactiveDismissDisabled(isSaving)
+        .navigationBarBackButtonHidden(isSaving)
         .sheet(isPresented: $showOriginal) {
             originalSheet
         }
@@ -119,16 +235,17 @@ struct ReviewView: View {
             syncTypedFields(force: true)
             applyDefaultTravelModeIfNeeded()
             locationNote = nil
+            resetPlaceOptions()
             resolveTask?.cancel()
             travelTask?.cancel()
-            travel = showsDriveSection ? .estimating : .idle
+            travel = TravelEstimator.shouldEstimate(for: drafts[index])
+                ? .estimating
+                : .unavailable(TravelEstimator.noLocationMessage)
             let task = Task {
                 await resolveCurrentPlace()
             }
             resolveTask = task
             await task.value
-            refreshConflicts()
-            scheduleTravelEstimate()
         }
         .task(id: conflictSignature) {
             refreshConflicts()
@@ -151,13 +268,35 @@ struct ReviewView: View {
             .font(.caption)
             .foregroundStyle(ScedraTheme.purple)
         } else if let resolved = current.resolvedLocation, !resolved.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(resolved)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(ScedraTheme.deepPurple)
-                Text(current.resolvedCaption ?? ScedraString("Nearby match"))
-                    .font(.caption)
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(resolved)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(ScedraTheme.deepPurple)
+                    Text(current.resolvedCaption ?? ScedraString("Nearby match"))
+                        .font(.caption)
+                        .foregroundStyle(ScedraTheme.purple)
+                }
+                if showsPlaceOptions {
+                    placeOptionList(excluding: resolved)
+                } else if !current.location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(ScedraString("Not this one?")) {
+                        Task { await revealPlaceOptions() }
+                    }
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(ScedraTheme.purple)
+                    .buttonStyle(.plain)
+                }
+            }
+        } else if showsPlaceOptions, !placeOptions.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(ScedraString("Which one did you mean?"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ScedraTheme.purple)
+                placeOptionList(excluding: nil)
+                Text(ScedraString("Not listed? Add a street or town to the location."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         } else if let locationNote {
             Text(locationNote)
@@ -166,12 +305,116 @@ struct ReviewView: View {
         }
     }
 
-    /// Always visible when there is a place and a start — loading, result, or an honest failure.
+    @ViewBuilder
+    private func placeOptionList(excluding displayLine: String?) -> some View {
+        let choices = placeOptions.filter { $0.place.displayLine != displayLine }
+        if isLoadingPlaceOptions {
+            ProgressView()
+                .tint(ScedraTheme.purple)
+        } else if choices.isEmpty {
+            Text(ScedraString("No other matches nearby — add a street or town to the location."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(choices) { option in
+                    Button {
+                        choosePlace(option)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(option.place.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ScedraTheme.deepPurple)
+                                if !option.place.address.isEmpty {
+                                    Text(option.place.address)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if let meters = option.meters {
+                                Text(distanceLabel(meters))
+                                    .font(.caption)
+                                    .foregroundStyle(ScedraTheme.purple)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if option.id != choices.last?.id {
+                        Divider()
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .background(ScedraTheme.blush, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func distanceLabel(_ meters: CLLocationDistance) -> String {
+        Measurement(value: meters, unit: UnitLength.meters)
+            .formatted(.measurement(width: .abbreviated, usage: .road, numberFormatStyle: .number.precision(.fractionLength(0...1))))
+    }
+
+    private func resetPlaceOptions() {
+        placeOptions = []
+        showsPlaceOptions = false
+        isLoadingPlaceOptions = false
+    }
+
+    /// The first lookup's runner-ups when there are some; otherwise a fresh search
+    /// that skips the remembered pick so she sees real alternatives.
+    private func revealPlaceOptions() async {
+        guard drafts.indices.contains(index) else { return }
+        let query = drafts[index].location.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = current.resolvedLocation
+        showsPlaceOptions = true
+        guard !placeOptions.contains(where: { $0.place.displayLine != shown }) else { return }
+        isLoadingPlaceOptions = true
+        let fresh = await placeResolver.lookup(query, ignoringMemory: true)
+        guard drafts.indices.contains(index),
+              drafts[index].location.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+        placeOptions = fresh.options
+        isLoadingPlaceOptions = false
+        if !placeOptions.isEmpty {
+            AnalyticsManager.locationOptionsPresented(count: placeOptions.count)
+        }
+    }
+
+    private func choosePlace(_ option: PlaceOption) {
+        guard drafts.indices.contains(index), option.place.hasUsablePin else { return }
+        let query = drafts[index].location.trimmingCharacters(in: .whitespacesAndNewlines)
+        var place = option.place
+        place.caption = ScedraString("Your pick")
+        drafts[index].applyResolvedPlace(place)
+        if !query.isEmpty {
+            placeResolver.rememberChoice(option.place, for: query)
+        }
+        showsPlaceOptions = false
+        locationNote = nil
+        AnalyticsManager.locationOptionSelected()
+        travelTask?.cancel()
+        travel = .estimating
+        refreshConflicts()
+        scheduleTravelEstimate()
+    }
+
+    /// Always visible when there is a start: good Maps minutes, loading, or a warning.
+    /// Never a guessed number — no drive is better than a bad drive.
     @ViewBuilder
     private var travelRow: some View {
         if showsDriveSection {
             switch travel {
-            case .idle, .estimating:
+            case .idle:
+                driveStatus(
+                    TravelEstimator.noLocationMessage,
+                    systemImage: "exclamationmark.triangle",
+                    spinning: false
+                )
+            case .estimating:
                 driveStatus(
                     TravelEstimator.loadingMessage(for: current.travelMode),
                     systemImage: nil,
@@ -194,7 +437,7 @@ struct ReviewView: View {
             case .unavailable(let reason):
                 driveStatus(
                     reason,
-                    systemImage: current.travelMode == .transit ? "tram" : "car",
+                    systemImage: "exclamationmark.triangle",
                     spinning: false
                 )
             }
@@ -208,7 +451,7 @@ struct ReviewView: View {
 
     private var showsDriveSection: Bool {
         guard drafts.indices.contains(index) else { return false }
-        return TravelEstimator.shouldEstimate(for: drafts[index])
+        return drafts[index].hasDisplayedDateAndTime
     }
 
     @ViewBuilder
@@ -245,30 +488,48 @@ struct ReviewView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let travelPrompt, !isSaving {
+                Text(travelPrompt)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-            Button(action: confirm) {
+            Button(action: primaryConfirmAction) {
                 Group {
                     if isSaving {
-                        ProgressView()
-                            .tint(.white)
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                            Text(saveStatus)
+                                .font(.headline)
+                        }
                     } else {
-                        Text("Confirm")
+                        Text(confirmButtonTitle)
                             .font(.headline)
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
             }
-            .background(ScedraTheme.purple, in: Capsule())
+            .buttonStyle(ConfirmButtonStyle(isSaving: isSaving))
             .foregroundStyle(.white)
-            .buttonStyle(.plain)
-            .disabled(isSaving)
-            .accessibilityLabel("Confirm")
+            .allowsHitTesting(!isSaving)
+            .accessibilityLabel(isSaving ? saveStatus : confirmButtonTitle)
             .onboardingCoachPulse(
-                isActive: onboarding.eventWalkthrough == .review,
+                isActive: onboarding.eventWalkthrough == .review && !isSaving,
                 showsArrow: true,
                 arrowSize: 16
             )
+            if travelPrompt != nil && !isSaving {
+                Button(ScedraString("Save without travel time")) {
+                    confirm(allowMissingTravel: true)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ScedraTheme.purple)
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.plain)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.top, 12)
@@ -620,9 +881,12 @@ struct ReviewView: View {
                 guard previous != newValue, drafts.indices.contains(index) else { return }
                 drafts[index].clearResolvedPlace()
                 locationNote = nil
+                resetPlaceOptions()
                 resolveTask?.cancel()
                 travelTask?.cancel()
-                travel = showsDriveSection ? .estimating : .idle
+                travel = TravelEstimator.shouldEstimate(for: drafts[index])
+                    ? .estimating
+                    : .unavailable(TravelEstimator.noLocationMessage)
                 let task = Task {
                     await resolveCurrentPlace()
                     scheduleTravelEstimate()
@@ -646,6 +910,7 @@ struct ReviewView: View {
                 drafts[index].location = newValue
                 drafts[index].clearResolvedPlace()
                 locationNote = nil
+                resetPlaceOptions()
                 scheduleResolve()
             }
         )
@@ -841,11 +1106,12 @@ struct ReviewView: View {
         return "\(start) – \(end)"
     }
 
-    /// The estimate Confirm will actually write. Nil while it is still being worked out —
-    /// Confirm never waits for it.
+    /// The estimate Confirm will write when it still matches the details on screen.
     private var readyTravel: TravelEstimate? {
-        if case .ready(let estimate) = travel { return estimate }
-        return nil
+        guard case .ready(let estimate) = travel,
+              DriveChainLogic.isPlausibleMapsMinutes(estimate.minutes)
+        else { return nil }
+        return estimate
     }
 
     /// What goes on the calendar: padded appointment, or official times plus a drive event.
@@ -867,9 +1133,43 @@ struct ReviewView: View {
             extraAfterMinutes: current.extraAfterMinutes,
             place: current.locationToSave,
             appointmentTitle: current.calendarTitle,
-            placement: DriveTimePlacement(rawValue: driveTimePlacementRaw) ?? .partOfEvent,
+            placement: DriveTimePlacement(rawValue: driveTimePlacementRaw) ?? .separateEvent,
             neighbors: neighborsForCurrent
         )
+    }
+
+    private func drivePlan(for draft: DraftEvent, travel: TravelEstimate?) -> DriveTimePlan {
+        let start = draft.arrivalTarget
+        let candidates = (calendar.today + calendar.selectedDayEvents)
+            .filter { !$0.isAllDay && !$0.isDriveEvent }
+            .sorted { $0.officialStart < $1.officialStart }
+        let previous = candidates.last { $0.officialStart < start }
+        let next = candidates.first { $0.officialStart > start }
+        let homeLabel = (UserDefaults.standard.string(forKey: PlaceResolver.homeAddressKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let neighbors = DriveTimeLogic.neighborsForExistingReturn(
+            previousPlace: previous?.placeLabel,
+            homeIsSet: PlaceResolver.isHomeAddressSet,
+            homeLabel: homeLabel,
+            nextPlace: next?.placeLabel,
+            travel: travel
+        )
+        return DriveTimeLogic.plan(
+            officialStart: draft.arrivalTarget,
+            officialEnd: draft.end,
+            travel: travel,
+            extraBeforeMinutes: draft.extraBeforeMinutes,
+            extraAfterMinutes: draft.extraAfterMinutes,
+            place: draft.locationToSave,
+            appointmentTitle: draft.calendarTitle,
+            placement: DriveTimePlacement(rawValue: driveTimePlacementRaw) ?? .separateEvent,
+            neighbors: neighbors
+        )
+    }
+
+    private static func milliseconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Int {
+        let parts = start.duration(to: end).components
+        return Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
     }
 
     private var neighborsForCurrent: DriveNeighborContext {
@@ -925,24 +1225,32 @@ struct ReviewView: View {
     private func scheduleResolve() {
         travelTask?.cancel()
         resolveTask?.cancel()
-        travel = showsDriveSection ? .estimating : .idle
+        travel = TravelEstimator.shouldEstimate(for: drafts[index])
+            ? .estimating
+            : .unavailable(TravelEstimator.noLocationMessage)
         resolveTask = Task {
-            try? await Task.sleep(for: .milliseconds(650))
+            try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
             await resolveCurrentPlace()
             scheduleTravelEstimate()
         }
     }
 
-    /// Fire-and-forget: the estimate is never awaited by Confirm.
+    /// Starts the route early. Confirm awaits this task instead of asking Maps again.
     /// Drive time still has to *show* — loading or an honest failure, never a blank.
     private func scheduleTravelEstimate() {
         travelTask?.cancel()
-        guard drafts.indices.contains(index) else { return }
+        travelGeneration += 1
+        let generation = travelGeneration
+        guard drafts.indices.contains(index) else {
+            travelInFlight = false
+            return
+        }
         let draft = drafts[index]
         nearbyTransitLine = nil
         guard TravelEstimator.shouldEstimate(for: draft) else {
-            travel = .idle
+            travelInFlight = false
+            travel = .unavailable(TravelEstimator.noLocationMessage)
             return
         }
         guard let latitude = draft.locationLatitude, let longitude = draft.locationLongitude else {
@@ -951,6 +1259,7 @@ struct ReviewView: View {
             let hasPlace = !draft.location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let lookupStillOpen = isResolvingLocation
                 || (draft.resolvedLocation == nil && locationNote == nil && hasPlace)
+            travelInFlight = false
             travel = lookupStillOpen
                 ? .estimating
                 : .unavailable(TravelEstimator.noPinMessage)
@@ -962,14 +1271,23 @@ struct ReviewView: View {
         let extraBefore = draft.extraBeforeMinutes
         let extraAfter = draft.extraAfterMinutes
         let mode = draft.travelMode
+        let signature = routeSignature(for: draft)
+        travelRouteSignature = nil
         travel = .estimating
+        travelInFlight = true
         travelTask = Task {
+            defer {
+                if travelGeneration == generation {
+                    travelInFlight = false
+                }
+            }
             let pin = await placeResolver.resolvedTravelOrigin()
             guard !Task.isCancelled else { return }
             guard let pin else {
                 travel = .unavailable(TravelEstimator.noOriginMessage)
                 return
             }
+            let routeStarted = ContinuousClock.now
             let estimate = await TravelEstimator.roundTripEstimate(
                 from: pin.location,
                 toLatitude: latitude,
@@ -983,6 +1301,9 @@ struct ReviewView: View {
                 extraAfterMinutes: extraAfter
             )
             guard !Task.isCancelled else { return }
+            routeCalculationMs = Self.milliseconds(from: routeStarted, to: ContinuousClock.now)
+            guard drafts.indices.contains(index), routeSignature(for: drafts[index]) == signature else { return }
+            travelRouteSignature = signature
             travel = estimate.map(TravelState.ready) ?? .unavailable(TravelEstimator.noRouteMessage(for: mode))
             if let stop = await NearbyTransit.nearest(
                 to: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
@@ -1006,10 +1327,17 @@ struct ReviewView: View {
             return
         }
 
-        var savedQueries = [query, title]
-        if !query.isEmpty, !title.isEmpty { savedQueries.append("\(title) \(query)") }
+        guard !query.isEmpty else {
+            drafts[index].clearResolvedPlace()
+            locationNote = nil
+            isResolvingLocation = false
+            return
+        }
+
+        var savedQueries = [query]
+        if !title.isEmpty { savedQueries.append("\(title) \(query)") }
         for candidate in savedQueries where !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let saved = await placeResolver.resolvedSavedPlace(matching: candidate) {
+            if let saved = await placeResolver.resolvedSavedPlace(matching: candidate), saved.hasUsablePin {
                 guard !Task.isCancelled, drafts.indices.contains(index) else { return }
                 drafts[index].applyResolvedPlace(saved)
                 if drafts[index].location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1022,15 +1350,9 @@ struct ReviewView: View {
         }
 
         if PlaceMemory.shouldPreferMemory(title: title, locationQuery: query),
-           let remembered = PlaceMemory.remembered(forTitle: title) {
+           let remembered = PlaceMemory.remembered(forTitle: title),
+           remembered.latitude != nil, remembered.longitude != nil {
             drafts[index].applyRememberedPlace(remembered)
-            locationNote = nil
-            isResolvingLocation = false
-            return
-        }
-
-        guard !query.isEmpty else {
-            drafts[index].clearResolvedPlace()
             locationNote = nil
             isResolvingLocation = false
             return
@@ -1038,18 +1360,26 @@ struct ReviewView: View {
 
         isResolvingLocation = true
         locationNote = nil
-        let place = await placeResolver.resolve(query)
+        let lookupStarted = ContinuousClock.now
+        let found = await placeResolver.lookup(query)
+        locationLookupMs = Self.milliseconds(from: lookupStarted, to: ContinuousClock.now)
         guard !Task.isCancelled, drafts.indices.contains(index) else { return }
         isResolvingLocation = false
+        placeOptions = found.options.filter { $0.place.hasUsablePin }
 
-        if let place {
+        if let place = found.best, place.hasUsablePin {
             drafts[index].applyResolvedPlace(place)
+            showsPlaceOptions = false
             locationNote = nil
         } else {
             drafts[index].clearResolvedPlace()
+            showsPlaceOptions = !placeOptions.isEmpty
+            if showsPlaceOptions {
+                AnalyticsManager.locationOptionsPresented(count: placeOptions.count)
+            }
             locationNote = PlaceResolver.placeAreaSplits(from: query).isEmpty
-                ? ScedraString("No nearby match — saving as entered")
-                : ScedraString("No match in that area — saving as entered")
+                ? ScedraString("Couldn’t find that place — no drive time added")
+                : ScedraString("No match in that area — no drive time added")
         }
     }
 
@@ -1077,50 +1407,236 @@ struct ReviewView: View {
         return "\(start) – \(end)"
     }
 
-    private func confirm() {
-        guard drafts.indices.contains(index) else { return }
-        dismissKeyboard()
-        if !commitTypedFields() {
-            // Locale-formatted clocks (narrow spaces, "10 h 16") must not block
-            // Confirm when the card is already showing a start–end window.
-            if drafts[index].hasDisplayedDateAndTime {
-                syncTypedFields(force: true)
-            } else {
-                errorMessage = ScedraString("Couldn’t read what you typed.")
-                return
-            }
-        }
-        // The card already shows a start–end clock window. That is the date and time.
-        guard let ready = CalendarSaveGate.readyToSave(drafts[index]) else {
-            errorMessage = CalendarStoreError.missingDateOrTime.errorDescription
-            return
-        }
-        drafts[index] = ready
+    private var confirmButtonTitle: String {
+        if travelPrompt != nil { return ScedraString("Try again") }
+        if savedEventID != nil { return ScedraString("Retry saving travel") }
+        return ScedraString("Confirm")
+    }
 
+    private func primaryConfirmAction() {
+        confirm(allowMissingTravel: false)
+    }
+
+    private func routeSignature(for draft: DraftEvent) -> ConfirmRouteSignature {
+        ConfirmRouteSignature(
+            place: draft.locationToSave,
+            latitude: draft.locationLatitude,
+            longitude: draft.locationLongitude,
+            arrival: draft.arrivalTarget,
+            end: draft.end,
+            mode: draft.travelMode,
+            extraBefore: draft.extraBeforeMinutes,
+            extraAfter: draft.extraAfterMinutes,
+            buffer: homeGap,
+            placement: driveTimePlacementRaw,
+            origin: searchFromRaw
+        )
+    }
+
+    private var unavailableTravelMessage: String? {
+        if case .unavailable(let reason) = travel { return reason }
+        return nil
+    }
+
+    /// Waits for the route already in flight. A newer edit is not overwritten
+    /// with the route that was current when Confirm was tapped.
+    private func resolveTravel(signature: ConfirmRouteSignature) async -> ConfirmTravelChoice {
+        let deadline = ContinuousClock.now.advanced(by: ConfirmTravelGate.waitLimit)
+        if let choice = travelChoice(signature: signature, timedOut: false) {
+            return choice
+        }
+        if isResolvingLocation, let resolveTask {
+            await resolveTask.value
+        }
+        if let choice = travelChoice(signature: signature, timedOut: false) {
+            return choice
+        }
+        if !travelInFlight {
+            scheduleTravelEstimate()
+        }
+        if travelInFlight, let travelTask {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let gate = ResumeOnce<Void>()
+                Task {
+                    await travelTask.value
+                    gate.resume(continuation, returning: ())
+                }
+                Task {
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    gate.resume(continuation, returning: ())
+                }
+            }
+        }
+        return travelChoice(signature: signature, timedOut: ContinuousClock.now >= deadline)
+            ?? .ask(unavailableTravelMessage ?? ScedraString("Maps didn’t return a travel time."))
+    }
+
+    private func travelChoice(signature: ConfirmRouteSignature, timedOut: Bool) -> ConfirmTravelChoice? {
+        guard drafts.indices.contains(index) else {
+            return .ask(ScedraString("Maps didn’t return a travel time."))
+        }
+        if routeSignature(for: drafts[index]) != signature {
+            return .ask(ScedraString("Those details changed. Check the drive time, then confirm again."))
+        }
+        let matching = travelRouteSignature == signature ? readyTravel : nil
+        let routeStillOpen: Bool
+        if case .estimating = travel {
+            routeStillOpen = true
+        } else {
+            routeStillOpen = false
+        }
+        return ConfirmTravelGate.choose(
+            needsTravel: true,
+            allowMissing: false,
+            estimate: matching,
+            estimateMatches: matching != nil,
+            failure: unavailableTravelMessage,
+            stillWorking: isResolvingLocation || travelInFlight || routeStillOpen,
+            timedOut: timedOut
+        )
+    }
+
+    private func confirm(allowMissingTravel: Bool = false) {
+        guard !isSaving, drafts.indices.contains(index) else { return }
+        // Paint the wheel before keyboard, parsing, or Maps. Those were the stall.
         isSaving = true
+        travelPrompt = nil
         errorMessage = nil
-        // Do not wait for MapKit. A hung place lookup used to leave Confirm
-        // spinning and never reach EventKit.
-        Task { @MainActor in
-            guard drafts.indices.contains(index) else {
+        saveStatus = ScedraString("Saving event…")
+        let conflicted = !conflicts.isEmpty
+        confirmTask = Task { @MainActor in
+            let clock = ContinuousClock()
+            let started = clock.now
+            var savedAt = ContinuousClock.now
+            var routeWasReady = false
+            await Task.yield()
+            defer {
+                let after = Self.milliseconds(from: savedAt, to: clock.now)
+                var timings = calendar.lastConfirmTimings
+                timings.locationLookupMs = locationLookupMs
+                timings.routeCalculationMs = routeCalculationMs
+                timings.routeReused = routeWasReady
+                timings.spinnerAfterWriteMs = after
+                calendar.lastConfirmTimings = timings
+                Logger(subsystem: "appenz.Scedra", category: "confirm").debug(
+                    "location \(timings.locationLookupMs) ms, route \(timings.routeCalculationMs) ms, reused \(timings.routeReused ? "yes" : "no"), appointment \(timings.appointmentWriteMs) ms, drives \(timings.driveWriteMs) ms, refresh \(timings.refreshAfterWriteMs) ms, spinner after write \(after) ms"
+                )
                 isSaving = false
+            }
+            dismissKeyboard()
+            guard drafts.indices.contains(index) else { return }
+            if !commitTypedFields() {
+                // Locale-formatted clocks (narrow spaces, "10 h 16") must not block
+                // Confirm when the card is already showing a start–end window.
+                if drafts[index].hasDisplayedDateAndTime {
+                    syncTypedFields(force: true)
+                } else {
+                    errorMessage = ScedraString("Couldn’t read what you typed.")
+                    AnalyticsManager.schedulingFailed(category: "unreadable")
+                    return
+                }
+            }
+            guard let ready = CalendarSaveGate.readyToSave(drafts[index]) else {
+                errorMessage = CalendarStoreError.missingDateOrTime.errorDescription
+                AnalyticsManager.schedulingFailed(category: "missing_time")
                 return
             }
-            drafts[index].acceptDisplayedDateAndTime()
+            drafts[index] = ready
+            let snapshot = drafts[index]
+            let signature = routeSignature(for: snapshot)
+            let needsTravel = TravelEstimator.shouldEstimate(for: snapshot)
+            let choice: ConfirmTravelChoice
+            if allowMissingTravel || !needsTravel {
+                choice = .proceedWithout
+                routeWasReady = false
+            } else if snapshot.locationLatitude == nil, showsPlaceOptions, !placeOptions.isEmpty {
+                choice = .ask(ScedraString("Pick a place, or save without travel time."))
+                routeWasReady = false
+            } else if let readyChoice = travelChoice(signature: signature, timedOut: false) {
+                choice = readyChoice
+                if case .proceed = readyChoice {
+                    routeWasReady = true
+                }
+            } else {
+                routeWasReady = false
+                saveStatus = ScedraString("Calculating travel time…")
+                choice = await resolveTravel(signature: signature)
+            }
+            let waited = clock.now
+            let waitMs = Self.milliseconds(from: started, to: waited)
+            if !routeWasReady, waitMs > 0 {
+                routeCalculationMs = waitMs
+            }
+            Logger(subsystem: "appenz.Scedra", category: "confirm").debug("travel wait \(waitMs) ms")
+            guard !Task.isCancelled else { return }
+            let travelToSave: TravelEstimate?
+            switch choice {
+            case .ask(let message):
+                travelPrompt = message
+                return
+            case .proceedWithout:
+                travelToSave = nil
+            case .proceed(let estimate):
+                guard drafts.indices.contains(index), routeSignature(for: drafts[index]) == signature else {
+                    travelPrompt = ScedraString("Those details changed. Check the drive time, then confirm again.")
+                    return
+                }
+                travelToSave = estimate
+            }
+            saveStatus = ScedraString("Saving event…")
+            let plan = travelToSave == nil ? nil : drivePlan(for: snapshot, travel: travelToSave)
+            let blocks = [plan?.driveEvent, plan?.returnDriveEvent].compactMap { $0 }.count
+            let steps = ConfirmSchedule.steps(
+                travelRequested: travelToSave != nil,
+                routeReady: routeWasReady,
+                driveBlockCount: blocks
+            )
+            Logger(subsystem: "appenz.Scedra", category: "confirm").debug("steps \(String(describing: steps))")
             do {
-                // Whatever estimate is in hand right now. Nil means the event saves at
-                // exactly the stated time rather than making her wait for a drive time.
-                try await calendar.save(drafts[index], travel: readyTravel)
+                _ = try await calendar.save(
+                    snapshot,
+                    travel: travelToSave,
+                    replacing: savedEventID,
+                    routeTravel: travelToSave != nil,
+                    drivePlan: plan,
+                    onProgress: { step in
+                        switch step {
+                        case .savingEvent:
+                            saveStatus = ScedraString("Saving event…")
+                        case .savingTravel:
+                            saveStatus = ScedraString("Saving travel…")
+                        }
+                    }
+                )
+                savedAt = clock.now
+                savedEventID = nil
+                let requested = travelToSave != nil
+                Task { @MainActor in
+                    AnalyticsManager.schedulingCompleted(
+                        travelRequested: requested,
+                        conflictDetected: conflicted
+                    )
+                }
                 if index + 1 < drafts.count {
                     index += 1
                 } else {
                     onFinished()
                     dismiss()
                 }
+            } catch let CalendarStoreError.travelBlocksFailed(savedID) {
+                savedEventID = savedID
+                errorMessage = CalendarStoreError.travelBlocksFailed(savedID: savedID).errorDescription
+                Task { @MainActor in
+                    AnalyticsManager.schedulingFailed(category: "travel_blocks")
+                }
             } catch {
                 errorMessage = error.localizedDescription
+                Task { @MainActor in
+                    AnalyticsManager.schedulingFailed(
+                        category: AnalyticsManager.schedulingCategory(for: error)
+                    )
+                }
             }
-            isSaving = false
         }
     }
 }
