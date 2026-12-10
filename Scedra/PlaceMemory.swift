@@ -17,6 +17,8 @@ enum PlaceMemory {
         let key = memoryKey(from: title)
         let place = location.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !place.isEmpty, !isGenericPOI(title) else { return }
+        // A failed pin must not be remembered — retries would keep skipping Maps.
+        guard latitude != nil, longitude != nil else { return }
         var map = load()
         let remembered = RememberedPlace(location: place, latitude: latitude, longitude: longitude)
         map[key] = remembered
@@ -101,8 +103,38 @@ enum PlaceMemory {
         return aliases
     }
 
+    /// She tapped this place for this exact text. Chains included — the
+    /// resolver only reuses it while she is near the pin.
+    static func rememberChoice(query: String, location: String, latitude: Double?, longitude: Double?) {
+        let key = normalize(query)
+        let place = location.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !place.isEmpty, latitude != nil, longitude != nil else { return }
+        var map = loadChoices()
+        map[key] = RememberedPlace(location: place, latitude: latitude, longitude: longitude)
+        if let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: choicesKey)
+        }
+    }
+
+    /// What she tapped for this text, else a place she saved under this name.
+    static func place(forQuery query: String) -> RememberedPlace? {
+        let key = normalize(query)
+        guard !key.isEmpty else { return nil }
+        if let chosen = loadChoices()[key] { return chosen }
+        let map = load()
+        return map[key] ?? map[memoryKey(from: query)]
+    }
+
     static func resetForTests() {
         defaults.removeObject(forKey: storageKey)
+        defaults.removeObject(forKey: choicesKey)
+    }
+
+    private static let choicesKey = "scedra.placeChoices"
+
+    private static func loadChoices() -> [String: RememberedPlace] {
+        guard let data = defaults.data(forKey: choicesKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: RememberedPlace].self, from: data)) ?? [:]
     }
 
     private static func load() -> [String: RememberedPlace] {
@@ -130,6 +162,8 @@ enum PlaceMemory {
         "barn", "stables", "stable", "ranch", "marina", "rink"
     ]
 
+    /// EventExtractor only: know when a title is a chain so "lunch mcdonalds"
+    /// can pull the place out of the sentence. Maps lookup never reads this.
     private static let poiBrands: Set<String> = [
         "mcdonalds", "mcdonald's", "mcdonald",
         "starbucks", "target", "walmart", "costco",

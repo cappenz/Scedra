@@ -69,7 +69,7 @@ Never sent: titles, queries, transcripts, coordinates, emails, `$set` / `$set_on
 | Event | Properties | When |
 |---|---|---|
 | `calendar_permission_result` | `access`, `granted` | After `requestAccessAndLoad` (deduped) |
-| `permission_result` | `access`, `granted` | **API ready; no production callers yet** |
+| `permission_result` | `access`, `granted` | Notifications auth (`HomeGapNotifier` / `LeaveToNavigateNotifier`); other `access` tokens reserved |
 
 ### Scheduling / events
 

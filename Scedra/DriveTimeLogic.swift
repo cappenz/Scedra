@@ -1,8 +1,8 @@
 import Foundation
 
 /// How drive time is written onto Apple Calendar for **new** Scedra events (Confirm).
-/// Default matches Confirm's original padding so existing users do not jump.
-/// Existing Apple Calendar events ignore this and always get separate blocks above and below.
+/// Unset Settings use a separate event. Existing Apple Calendar events ignore this
+/// and always get separate blocks above and below.
 enum DriveTimePlacement: String, CaseIterable, Identifiable {
     /// Pad/shift the EventKit event. Official appointment times stay in notes.
     case partOfEvent
@@ -20,7 +20,7 @@ enum DriveTimePlacement: String, CaseIterable, Identifiable {
 
     static func resolved(defaults: UserDefaults = .standard) -> DriveTimePlacement {
         DriveTimePlacement(rawValue: defaults.string(forKey: UserProfile.driveTimePlacementKey) ?? "")
-            ?? .partOfEvent
+            ?? .separateEvent
     }
 }
 
@@ -151,7 +151,7 @@ enum DriveTimeLogic {
         item: TodayItem,
         travel: TravelEstimate,
         neighbors: DriveNeighborContext = DriveNeighborContext(),
-        placement: DriveTimePlacement = .partOfEvent,
+        placement: DriveTimePlacement = .separateEvent,
         existingDriveEventIdentifier: String? = nil,
         existingReturnDriveEventIdentifier: String? = nil
     ) -> DriveTimeWrite {
@@ -398,6 +398,20 @@ enum DriveTimeLogic {
         return isDriveEvent(title: title, notes: notes)
     }
 
+    /// "Drive to Work" the user typed into Apple Calendar — no Scedra notes and
+    /// never linked. Reconcile must not delete it or stack a copy on top.
+    static func isUserMadeDrive(title: String, notes: String?, identifier: String = "") -> Bool {
+        guard isDriveEvent(title: title, notes: notes) else { return false }
+        if !identifier.isEmpty, DriveEventLinkStore.allDriveIdentifiers().contains(identifier) {
+            return false
+        }
+        let text = notes ?? ""
+        return !(text.contains(driveMarker)
+            || text.contains(keyPrefix)
+            || text.contains(legPrefix)
+            || text.contains(EventNotes.marker))
+    }
+
     static func driveNotes(forAppointment identifier: String, leg: DriveLeg = .inbound) -> String {
         let fromID = leg == .inbound ? nil : identifier
         let toID = leg == .onward ? nil : identifier
@@ -633,14 +647,17 @@ enum DriveTimeLogic {
             onwardID: onwardID
         )
 
+        // Nil / throttled Maps must keep the last good Drive to / Drive home.
+        // Same-place / Home skips still delete — those have a real travel value.
+        let canReplace = (travel?.minutes ?? 0) > 0
         return DriveTimePlan(
             appointmentStart: officialStart,
             appointmentEnd: officialEnd,
             isAppointmentPadded: false,
             driveEvent: inbound,
             returnDriveEvent: onward,
-            removeDriveEventIdentifier: inbound == nil ? inboundID : nil,
-            removeReturnDriveEventIdentifier: onward == nil ? onwardID : nil
+            removeDriveEventIdentifier: inbound == nil && canReplace ? inboundID : nil,
+            removeReturnDriveEventIdentifier: onward == nil && canReplace ? onwardID : nil
         )
     }
 

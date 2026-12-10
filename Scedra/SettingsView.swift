@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @AppStorage(UserProfile.nameKey) private var name = ""
@@ -8,8 +9,10 @@ struct SettingsView: View {
     @AppStorage(UserProfile.standingBringKey) private var standingBring = ""
     @AppStorage(UserProfile.travelModeKey) private var travelModeRaw = TravelMode.drive.rawValue
     @AppStorage(UserProfile.walkMinutesKey) private var walkMinutes = 15
-    @AppStorage(UserProfile.driveTimePlacementKey) private var driveTimePlacementRaw = DriveTimePlacement.partOfEvent.rawValue
+    @AppStorage(UserProfile.driveTimePlacementKey) private var driveTimePlacementRaw = DriveTimePlacement.separateEvent.rawValue
     @AppStorage(ScedraThemeStore.key) private var themeID = ScedraThemeID.lavender.rawValue
+    @AppStorage(AnalyticsManager.consentKey) private var analyticsEnabled = false
+    @State private var analyticsIDNote = ""
     @State private var details = ProfileDetailsStore.load()
     @FocusState private var focusedField: SettingsField?
     @State private var highlightHome = false
@@ -31,7 +34,7 @@ struct SettingsView: View {
 
     private var driveTimePlacement: Binding<DriveTimePlacement> {
         Binding(
-            get: { DriveTimePlacement(rawValue: driveTimePlacementRaw) ?? .partOfEvent },
+            get: { DriveTimePlacement(rawValue: driveTimePlacementRaw) ?? .separateEvent },
             set: { driveTimePlacementRaw = $0.rawValue }
         )
     }
@@ -45,14 +48,15 @@ struct SettingsView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 22) {
                             profileCard
-                            OnboardingSettingsEntry(guide: onboarding) {
-                                dismiss()
-                            }
                             moveCard
                             betweenStopsCard
                             homeCard
                                 .id(Self.homeAnchor)
                             detailsCard
+                            privacyCard
+                            OnboardingSettingsEntry(guide: onboarding) {
+                                dismiss()
+                            }
                         }
                         .padding(20)
                     }
@@ -110,6 +114,47 @@ struct SettingsView: View {
             themeRow
         }
         .scedraCard()
+    }
+
+    private var privacyCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ScedraString("Privacy"))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ScedraTheme.deepPurple)
+            Toggle(ScedraString("Share analytics with PostHog"), isOn: $analyticsEnabled)
+                .tint(ScedraTheme.purple)
+                .onChange(of: analyticsEnabled) { _, enabled in
+                    AnalyticsManager.setEnabled(enabled)
+                }
+            Text(ScedraString("App usage and basic device information, such as OS and device type. Event names, places, voice, and photos stay on this phone. Session replay is off."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text(ScedraString("To request deletion of previously collected analytics, copy your analytics ID and email charlotte@appenzeller.net. Turning off analytics stops future collection but does not delete information already collected."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button(action: copyAnalyticsID) {
+                Text(ScedraString("Copy analytics ID"))
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(ScedraTheme.purple)
+            }
+            .buttonStyle(.plain)
+            if !analyticsIDNote.isEmpty {
+                Text(analyticsIDNote)
+                    .font(.footnote)
+                    .foregroundStyle(ScedraTheme.deepPurple)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
+        }
+        .scedraCard()
+    }
+
+    private func copyAnalyticsID() {
+        guard let identifier = AnalyticsManager.existingInstallationIdentifier() else {
+            analyticsIDNote = ScedraString("No analytics ID available.")
+            return
+        }
+        UIPasteboard.general.string = identifier
+        analyticsIDNote = ScedraString("Copied")
     }
 
     private var selectedTheme: ScedraThemeID {
@@ -251,8 +296,8 @@ struct SettingsView: View {
         onboarding.consumePendingFocusHome()
         highlightHome = true
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(180))
-            withAnimation(.easeInOut(duration: 0.35)) {
+            try? await Task.sleep(for: .milliseconds(80))
+            withAnimation(.easeInOut(duration: 0.2)) {
                 proxy.scrollTo(Self.homeAnchor, anchor: .bottom)
             }
         }

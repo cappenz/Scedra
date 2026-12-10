@@ -17,6 +17,8 @@ struct DayTimelineView: View {
     var onDelete: (TodayItem) -> Void
     /// Signed number of days to move by, so the view can drive the existing day picker.
     var onShiftDay: (Int) -> Void
+    /// Pull down at the top: resync Apple Calendar and rebuild this day's drives.
+    var onRefresh: () async -> Void = {}
 
     private let gutterWidth: CGFloat = 52
     private let laneInset: CGFloat = 4
@@ -55,6 +57,7 @@ struct DayTimelineView: View {
                 }
                 .coordinateSpace(.named(contentSpace))
             }
+            .refreshable { await onRefresh() }
             .onScrollGeometryChange(for: CGRect.self) { geo in
                 geo.visibleRect
             } action: { _, rect in

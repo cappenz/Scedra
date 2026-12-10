@@ -10,8 +10,9 @@ enum CalendarTravelBackfill {
     /// Tests replace Maps with known minutes. Production leaves this nil.
     static var estimateProvider: (([DriveChainStop]) async -> DriveChainEstimates)?
     /// Live `MKDirections` this pass. Cache hits are free; the 2-at-a-time gate
-    /// still applies. Remaining unresolved events wait for the next appear.
-    static let liveDirectionsPerPass = 4
+    /// still applies. Sized so a Home + two-away demo (between + inbound +
+    /// home + remaining home legs) finishes in one pass.
+    static let liveDirectionsPerPass = 16
 
     static func shouldEstimate(_ item: TodayItem) -> Bool {
         guard !item.isAllDay, !item.isDriveEvent else { return false }
@@ -29,7 +30,8 @@ enum CalendarTravelBackfill {
         return !hasDriveSibling
     }
 
-    /// Location text, street after ·, address in notes, then title.
+    /// Location text, street after ·, or an address in notes. Never the title —
+    /// that turned "Class" / "Lunch" into fake Drive to blocks hours long.
     static func destinationQuery(for item: TodayItem) -> String? {
         let location = item.location?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let notesAddress = addressFromNotes(item)
@@ -43,8 +45,7 @@ enum CalendarTravelBackfill {
         if let notesAddress, !notesAddress.isEmpty { return notesAddress }
         let fromNotes = item.savedInfo.placeFromNotes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !fromNotes.isEmpty { return fromNotes }
-        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return title.isEmpty ? nil : title
+        return nil
     }
 
     static func addressFromNotes(_ item: TodayItem) -> String? {
@@ -158,6 +159,17 @@ enum CalendarTravelBackfill {
     ) async {
         let unique = timedAppointments(items)
         guard unique.contains(where: { !$0.isDriveEvent && !$0.isAllDay }) else { return }
+        var days = Set<Date>()
+        let calendarDay = Calendar.current
+        for item in unique {
+            days.insert(calendarDay.startOfDay(for: item.officialStart))
+            days.insert(calendarDay.startOfDay(for: item.start))
+        }
+        // Siblings first. Notes fill used to burn MKDirections before the chain
+        // ever ran — GEOError -3 then left the demo calendar empty.
+        for day in days.sorted() {
+            await calendar.reconcileDrives(on: day)
+        }
         let pin = await resolver.resolvedSearchOrigin()
         let defaults = UserDefaults.standard
         let mode = TravelMode.appointmentDefault()
@@ -198,15 +210,6 @@ enum CalendarTravelBackfill {
                 )
             }
         }
-        var days = Set<Date>()
-        let calendarDay = Calendar.current
-        for item in unique {
-            days.insert(calendarDay.startOfDay(for: item.officialStart))
-            days.insert(calendarDay.startOfDay(for: item.start))
-        }
-        for day in days.sorted() {
-            await calendar.reconcileDrives(on: day)
-        }
     }
 
     /// Rebuild the day's Drive to / Drive from / Drive home siblings as one chain.
@@ -218,22 +221,71 @@ enum CalendarTravelBackfill {
         origin: CLLocation? = nil,
         homeLocation: CLLocation? = nil,
         homeLabel: String? = nil,
-        seeded: DriveChainEstimates = DriveChainEstimates()
-    ) async {
-        let unique = timedAppointments(items)
-        let day = unique.first?.officialStart
-            ?? unique.first?.start
-            ?? items.first { !$0.isDriveEvent }?.officialStart
-            ?? items.first?.start
+        seeded: DriveChainEstimates = DriveChainEstimates(),
+        day requestedDay: Date? = nil,
+        freshMaps: Bool = false,
+        allowLiveMaps: Bool = true,
+        quickPass: Bool = false
+    ) async -> Bool {
+        let clock = Calendar.current
+        let unique: [TodayItem]
+        let day: Date?
+        let userDrives: [TodayItem]
         let drives: [TodayItem]
-        if let day {
-            drives = calendar.driveSiblings(on: day)
+        if let requestedDay {
+            // Items span yesterday…tomorrow so ownership can see neighbours;
+            // this pass only plans appointments that start on its own day.
+            let dayStart = clock.startOfDay(for: requestedDay)
+            let dayEnd = clock.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
+            let allTimed = timedOccurrences(items)
+            unique = timedAppointments(allTimed.filter { $0.officialStart >= dayStart && $0.officialStart < dayEnd })
+            day = dayStart
+            let anchors = allTimed.map {
+                DriveChainAnchor(id: $0.id, start: $0.officialStart, end: $0.officialEnd)
+            }
+            var nearby: [TodayItem] = []
+            var seen = Set<String>()
+            for offset in -1...1 {
+                guard let other = clock.date(byAdding: .day, value: offset, to: dayStart) else { continue }
+                for sibling in calendar.driveSiblings(on: other) where seen.insert(sibling.id).inserted {
+                    nearby.append(sibling)
+                }
+            }
+            userDrives = nearby.filter {
+                DriveTimeLogic.isUserMadeDrive(title: $0.title, notes: $0.notes, identifier: $0.id)
+            }
+            let userIDs = Set(userDrives.map(\.id))
+            drives = nearby.filter { drive in
+                guard !userIDs.contains(drive.id) else { return false }
+                return DriveChainLogic.siblingBelongs(
+                    DriveChainExistingSibling(
+                        id: drive.id,
+                        chainKey: DriveTimeLogic.chainKey(fromNotes: drive.notes),
+                        start: drive.start,
+                        end: drive.end
+                    ),
+                    dayStart: dayStart,
+                    dayEnd: dayEnd,
+                    anchors: anchors
+                )
+            }
         } else {
-            drives = unique.filter {
-                $0.isDriveEvent
-                    || DriveTimeLogic.isScedraLinkedDrive(title: $0.title, notes: $0.notes, identifier: $0.id)
+            unique = timedAppointments(items)
+            day = unique.first?.officialStart
+                ?? unique.first?.start
+                ?? items.first { !$0.isDriveEvent }?.officialStart
+                ?? items.first?.start
+            userDrives = []
+            if let day {
+                drives = calendar.driveSiblings(on: day)
+            } else {
+                drives = unique.filter {
+                    $0.isDriveEvent
+                        || DriveTimeLogic.isScedraLinkedDrive(title: $0.title, notes: $0.notes, identifier: $0.id)
+                }
             }
         }
+        let ownedDriveIDs = Set(drives.map(\.id))
         // Every timed appointment that day — Scedra and Apple Calendar — including
         // ones that already have notes or failed a previous pin/drive pass.
         let appointments = unique.filter {
@@ -246,9 +298,13 @@ enum CalendarTravelBackfill {
                     legs: [],
                     removeIdentifiers: drives.map(\.id)
                 )
-                try? calendar.applyDriveChain(empty, calendar: nil, covering: day)
+                do {
+                    try calendar.applyDriveChain(empty, calendar: nil, covering: day, owned: ownedDriveIDs)
+                } catch {
+                    return false
+                }
             }
-            return
+            return true
         }
 
         let defaults = UserDefaults.standard
@@ -259,7 +315,7 @@ enum CalendarTravelBackfill {
         let transport = TravelEstimator.transportType(for: mode)
         let label = (homeLabel ?? defaults.string(forKey: PlaceResolver.homeAddressKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let usesLiveMaps = estimateProvider == nil
+        let usesLiveMaps = estimateProvider == nil && !quickPass
         let homePin: CLLocation?
         if !usesLiveMaps {
             homePin = homeLocation
@@ -285,6 +341,7 @@ enum CalendarTravelBackfill {
             var next = item
             if usesLiveMaps,
                next.navigationCoordinate == nil,
+               next.hasRealPlace,
                let query = destinationQuery(for: next),
                let place = await resolver.resolve(query, allowLiveGPS: false) {
                 next.latitude = place.latitude
@@ -302,20 +359,15 @@ enum CalendarTravelBackfill {
         resolved.sort { $0.officialStart < $1.officialStart }
 
         let chainStops = resolved.map { item -> DriveChainStop in
-            let place = item.placeLabel
-                ?? destinationQuery(for: item)
-                ?? ""
-            let padded = item.savedInfo.isScedraEvent
-                && DriveTimePlacement.resolved() == .partOfEvent
-                && item.start < item.officialStart.addingTimeInterval(-30)
+            let place = item.hasRealPlace ? (item.placeLabel ?? "") : ""
             return DriveChainStop(
                 id: item.id,
                 title: item.title,
                 place: place,
                 start: item.officialStart,
                 end: item.officialEnd,
-                usesHome: HomeGapLogic.looksLikeHome(place),
-                padsInbound: padded
+                usesHome: !item.hasRealPlace || HomeGapLogic.looksLikeHome(place),
+                padsInbound: padsInbound(for: item)
             )
         }
 
@@ -324,86 +376,47 @@ enum CalendarTravelBackfill {
         if let provider = estimateProvider {
             estimates = await provider(chainStops)
             estimates.fillMissing(from: seeded)
-        } else {
+        } else if !freshMaps {
             estimates = seeded
             for item in appointments {
-                if let minutes = LeaveToNavigateNotifier.driveMinutes(from: item.savedInfo.driveLine), minutes > 0 {
-                    if estimates.fromHome[item.id] == nil { estimates.fromHome[item.id] = minutes }
+                if let minutes = LeaveToNavigateNotifier.driveMinutes(from: item.savedInfo.driveLine),
+                   DriveChainLogic.isPlausibleMapsMinutes(minutes),
+                   estimates.fromHome[item.id] == nil {
+                    estimates.fromHome[item.id] = minutes
                 }
-                if let back = LeaveToNavigateNotifier.returnMinutes(from: item.savedInfo.driveLine), back > 0 {
-                    if estimates.toHome[item.id] == nil { estimates.toHome[item.id] = back }
+                if let back = LeaveToNavigateNotifier.returnMinutes(from: item.savedInfo.driveLine),
+                   DriveChainLogic.isPlausibleMapsMinutes(back),
+                   estimates.toHome[item.id] == nil {
+                    estimates.toHome[item.id] = back
                 }
             }
         }
         if estimateProvider == nil {
-            seedEstimates(from: drives, bufferMinutes: buffer, into: &estimates)
-            var liveBudget = liveDirectionsPerPass
-            let orderedAway = prioritizedForRetry(
-                resolved.filter { item in away.contains { $0.id == item.id } },
-                siblingIDs: siblingIDs
-            )
-            for item in orderedAway {
-                guard let stop = away.first(where: { $0.id == item.id }),
-                      let pin = item.navigationCoordinate
-                else { continue }
-                if let homePin {
-                    if estimates.fromHome[stop.id] == nil,
-                       !TravelEstimator.isApproximatelySamePlace(homePin.coordinate, pin) {
-                        let inbound = await mapsMinutesIfBudgeted(
-                            from: homePin.coordinate,
-                            to: pin,
-                            departingAt: TravelEstimator.leaveBy(
-                                start: stop.start,
-                                travelMinutes: 0,
-                                bufferMinutes: buffer
-                            ),
-                            transportType: transport,
-                            budget: &liveBudget
-                        )
-                        if let inbound, inbound > 0 {
-                            estimates.fromHome[stop.id] = inbound
-                        }
-                    }
-                    if estimates.toHome[stop.id] == nil,
-                       !TravelEstimator.isApproximatelySamePlace(pin, homePin.coordinate) {
-                        let outbound = await mapsMinutesIfBudgeted(
-                            from: pin,
-                            to: homePin.coordinate,
-                            departingAt: stop.end,
-                            transportType: transport,
-                            budget: &liveBudget
-                        )
-                        if let outbound, outbound > 0 {
-                            estimates.toHome[stop.id] = outbound
-                        }
-                    }
-                } else if let travelOrigin, estimates.fromHome[stop.id] == nil,
-                          !TravelEstimator.isApproximatelySamePlace(travelOrigin.coordinate, pin) {
-                    let inbound = await mapsMinutesIfBudgeted(
-                        from: travelOrigin.coordinate,
-                        to: pin,
-                        departingAt: TravelEstimator.leaveBy(
-                            start: stop.start,
-                            travelMinutes: 0,
-                            bufferMinutes: buffer
-                        ),
-                        transportType: transport,
-                        budget: &liveBudget
-                    )
-                    if let inbound, inbound > 0 {
-                        estimates.fromHome[stop.id] = inbound
-                    }
-                }
+            // Keep last-good sibling minutes even when this pass does not call Maps.
+            if !freshMaps {
+                seedEstimates(from: drives, bufferMinutes: buffer, into: &estimates)
             }
-            if away.count >= 2 {
-                for index in 0..<(away.count - 1) {
-                    let first = away[index]
-                    let second = away[index + 1]
-                    let key = "\(first.id)|\(second.id)"
-                    guard estimates.between[key] == nil,
-                          !DriveTimeLogic.isSamePlace(first.place, second.place),
-                          let from = resolved.first(where: { $0.id == first.id })?.navigationCoordinate,
-                          let to = resolved.first(where: { $0.id == second.id })?.navigationCoordinate,
+        }
+        if estimateProvider == nil && allowLiveMaps && !quickPass {
+            // A fresh pass asks Maps again; a sibling Maps can't replace this
+            // time still stays (plan keeps last-good legs without an estimate).
+            var liveBudget = liveDirectionsPerPass
+            let byID = Dictionary(uniqueKeysWithValues: resolved.map { ($0.id, $0) })
+            let includeFromHome = homePin != nil || travelOrigin != nil
+            let includeToHome = homePin != nil
+            for need in DriveChainLogic.mapsNeeds(
+                away: away,
+                estimates: estimates,
+                includeFromHome: includeFromHome,
+                includeToHome: includeToHome,
+                minHomeMinutes: minHome,
+                leavingHomeBuffer: buffer
+            ) {
+                switch need {
+                case .between(let fromID, let toID):
+                    guard let first = away.first(where: { $0.id == fromID }),
+                          let from = byID[fromID]?.navigationCoordinate,
+                          let to = byID[toID]?.navigationCoordinate,
                           !TravelEstimator.isApproximatelySamePlace(from, to)
                     else { continue }
                     let minutes = await mapsMinutesIfBudgeted(
@@ -413,32 +426,97 @@ enum CalendarTravelBackfill {
                         transportType: transport,
                         budget: &liveBudget
                     )
-                    if let minutes, minutes > 0 {
-                        estimates.between[key] = minutes
+                    if let minutes, DriveChainLogic.isPlausibleMapsMinutes(minutes) {
+                        estimates.between["\(fromID)|\(toID)"] = minutes
+                    }
+                case .fromHome(let stopID):
+                    guard let stop = away.first(where: { $0.id == stopID }),
+                          let pin = byID[stopID]?.navigationCoordinate,
+                          let origin = homePin ?? travelOrigin,
+                          !TravelEstimator.isApproximatelySamePlace(origin.coordinate, pin)
+                    else { continue }
+                    let inbound = await mapsMinutesIfBudgeted(
+                        from: origin.coordinate,
+                        to: pin,
+                        departingAt: TravelEstimator.leaveBy(
+                            start: stop.start,
+                            travelMinutes: 0,
+                            bufferMinutes: buffer
+                        ),
+                        transportType: transport,
+                        budget: &liveBudget
+                    )
+                    if let inbound, DriveChainLogic.isPlausibleMapsMinutes(inbound) {
+                        estimates.fromHome[stopID] = inbound
+                    }
+                case .toHome(let stopID):
+                    guard let stop = away.first(where: { $0.id == stopID }),
+                          let pin = byID[stopID]?.navigationCoordinate,
+                          let homePin,
+                          !TravelEstimator.isApproximatelySamePlace(pin, homePin.coordinate)
+                    else { continue }
+                    let outbound = await mapsMinutesIfBudgeted(
+                        from: pin,
+                        to: homePin.coordinate,
+                        departingAt: stop.end,
+                        transportType: transport,
+                        budget: &liveBudget
+                    )
+                    if let outbound, DriveChainLogic.isPlausibleMapsMinutes(outbound) {
+                        estimates.toHome[stopID] = outbound
                     }
                 }
             }
         }
 
-        var existing: [String: String] = DriveEventLinkStore.allChainEntries()
+        // A link-store entry for a recurring event's key can point at another
+        // day's drive; reusing it would drag that drive onto this day.
+        var existing = DriveEventLinkStore.allChainEntries().filter { ownedDriveIDs.contains($0.value) }
         for item in drives {
             if let key = DriveTimeLogic.chainKey(fromNotes: item.notes) {
                 existing[key] = item.id
             }
         }
         let stale = Set(drives.map(\.id))
+        let junk = drives.compactMap { drive -> String? in
+            let sibling = DriveChainExistingSibling(
+                id: drive.id,
+                chainKey: DriveTimeLogic.chainKey(fromNotes: drive.notes),
+                start: drive.start,
+                end: drive.end
+            )
+            return DriveChainLogic.isJunkSibling(sibling, stops: chainStops) ? drive.id : nil
+        }
 
-        let plan = DriveChainLogic.plan(
+        let planned = DriveChainLogic.plan(
             stops: chainStops,
             estimates: estimates,
             minHomeMinutes: minHome,
             leavingHomeBuffer: buffer,
             existingIdentifiers: existing,
             staleIdentifiers: Array(stale),
+            junkIdentifiers: junk,
             homeLabel: label.isEmpty ? ScedraString("Home") : label,
             mode: mode
         )
-        try? calendar.applyDriveChain(plan, calendar: nil, covering: day)
+        let plan = DriveChainLogic.droppingLegs(
+            coveredBy: userDrives.map { (start: $0.start, end: $0.end) },
+            from: planned
+        )
+        do {
+            try calendar.applyDriveChain(plan, calendar: nil, covering: day, owned: ownedDriveIDs)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Settings “part of the event” inbound pad is only for new Scedra Confirm
+    /// saves. Existing Apple Calendar events always get a Drive to sibling.
+    static func padsInbound(for item: TodayItem) -> Bool {
+        guard item.savedInfo.isScedraEvent else { return false }
+        guard DriveTimePlacement.resolved() == .partOfEvent else { return false }
+        return item.start < item.officialStart.addingTimeInterval(-30)
     }
 
     /// Last written sibling duration is a known estimate — skip Maps for that pair.
@@ -450,7 +528,7 @@ enum CalendarTravelBackfill {
         let buffer = max(bufferMinutes, 0)
         for drive in drives {
             let duration = Int(drive.end.timeIntervalSince(drive.start) / 60)
-            guard duration > 0 else { continue }
+            guard DriveChainLogic.isPlausibleMapsMinutes(duration) else { continue }
             let ends = DriveTimeLogic.endpointIDs(fromNotes: drive.notes)
             switch DriveTimeLogic.inferredLeg(title: drive.title, notes: drive.notes) {
             case .inbound:
@@ -483,6 +561,21 @@ enum CalendarTravelBackfill {
                 return false
             }
             return seen.insert(item.id).inserted
+        }
+        .sorted { $0.officialStart < $1.officialStart }
+    }
+
+    /// Like `timedAppointments`, but each recurring occurrence stays separate
+    /// (they share one EventKit id).
+    static func timedOccurrences(_ items: [TodayItem]) -> [TodayItem] {
+        var seen = Set<String>()
+        return items.filter { item in
+            guard !item.isAllDay else { return false }
+            if item.isDriveEvent
+                || DriveTimeLogic.isScedraLinkedDrive(title: item.title, notes: item.notes, identifier: item.id) {
+                return false
+            }
+            return seen.insert(item.occurrenceKey).inserted
         }
         .sorted { $0.officialStart < $1.officialStart }
     }

@@ -126,6 +126,7 @@ final class OnboardingGuide {
         }
         persist(OnboardingProgress(), animated: false)
         showsWelcome = true
+        AnalyticsManager.onboardingStarted()
     }
 
     func acknowledgeWelcome() {
@@ -133,6 +134,7 @@ final class OnboardingGuide {
         next.welcomeSeen = true
         persist(next)
         showsWelcome = false
+        AnalyticsManager.onboardingStepCompleted(step: "welcome")
     }
 
     func dismissAll() {
@@ -146,10 +148,15 @@ final class OnboardingGuide {
     }
 
     func skip(_ step: OnboardingStep) {
+        guard !progress.isDone(step) else {
+            if step == .event { eventWalkthrough = nil }
+            return
+        }
         if step == .event {
             eventWalkthrough = nil
         }
-        markDone(step)
+        AnalyticsManager.onboardingStepSkipped(step: step.rawValue)
+        markDone(step, fromSkip: true)
     }
 
     func reopenFromSettings() {
@@ -170,7 +177,7 @@ final class OnboardingGuide {
             pendingFocusHome = true
             tabRequest = .capture
         case .event:
-            withAnimation(.easeInOut(duration: 0.28)) {
+            withAnimation(.easeInOut(duration: 0.18)) {
                 eventWalkthrough = .captureModes
                 eventCoachEpoch += 1
             }
@@ -203,7 +210,7 @@ final class OnboardingGuide {
 
     func noteCaptureModePicked() {
         guard eventWalkthrough == .captureModes else { return }
-        withAnimation(.easeInOut(duration: 0.28)) {
+        withAnimation(.easeInOut(duration: 0.18)) {
             eventWalkthrough = .captureInput
         }
     }
@@ -222,7 +229,8 @@ final class OnboardingGuide {
         guard eventWalkthrough == .review else { return }
         eventWalkthrough = .saved
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2800))
+            // Short linger so Confirm → next checklist step does not feel stuck.
+            try? await Task.sleep(for: .milliseconds(900))
             guard eventWalkthrough == .saved else { return }
             eventWalkthrough = nil
         }
@@ -241,13 +249,17 @@ final class OnboardingGuide {
         markDone(.task)
     }
 
-    private func markDone(_ step: OnboardingStep) {
+    private func markDone(_ step: OnboardingStep, fromSkip: Bool = false) {
         guard !progress.isDone(step) else { return }
         let wasAllDone = progress.allDone
         var next = progress
         next.markDone(step)
         persist(next)
+        if !fromSkip {
+            AnalyticsManager.onboardingStepCompleted(step: step.rawValue)
+        }
         if next.allDone, !wasAllDone, next.welcomeSeen, !next.dismissed {
+            AnalyticsManager.onboardingCompleted()
             showYoureSetThenHide()
         }
     }
@@ -255,7 +267,7 @@ final class OnboardingGuide {
     private func showYoureSetThenHide() {
         showsYoureSet = true
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1600))
+            try? await Task.sleep(for: .milliseconds(700))
             guard progress.allDone, !progress.dismissed else { return }
             var next = progress
             next.dismissed = true
@@ -266,7 +278,7 @@ final class OnboardingGuide {
 
     private func persist(_ next: OnboardingProgress, animated: Bool = true) {
         if animated {
-            withAnimation(.easeInOut(duration: 0.28)) {
+            withAnimation(.easeInOut(duration: 0.18)) {
                 progress = next
             }
         } else {

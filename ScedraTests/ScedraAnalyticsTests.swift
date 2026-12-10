@@ -62,13 +62,23 @@ final class ScedraAnalyticsTests: XCTestCase {
             "$os_name": "iOS",
             "$device_name": "Ada’s iPhone",
             "$geoip_disable": false,
+            "$session_id": "sess-keep-me",
+            "$window_id": "win-keep-me",
             "latitude": 1.2
         ])
         XCTAssertEqual(outgoing["$geoip_disable"] as? Bool, true)
         XCTAssertEqual(outgoing["$os_name"] as? String, "iOS")
+        // Sessions product needs these SDK keys; sanitizer must not strip them.
+        XCTAssertEqual(outgoing["$session_id"] as? String, "sess-keep-me")
+        XCTAssertEqual(outgoing["$window_id"] as? String, "win-keep-me")
         XCTAssertNil(outgoing["title"])
         XCTAssertNil(outgoing["$device_name"])
         XCTAssertNil(outgoing["latitude"])
+        XCTAssertTrue(AnalyticsManager.eventNames.contains("first_event_created"))
+        XCTAssertTrue(AnalyticsManager.eventNames.contains("onboarding_step_completed"))
+        XCTAssertTrue(AnalyticsManager.eventNames.contains("onboarding_step_skipped"))
+        XCTAssertTrue(AnalyticsManager.eventNames.contains("permission_result"))
+        XCTAssertTrue(AnalyticsManager.eventNames.contains("feature_used"))
     }
 
     func testFreeTextPropertyValuesAreNotSent() {
@@ -197,6 +207,27 @@ final class ScedraAnalyticsTests: XCTestCase {
             )
         ])
         XCTAssertEqual(clean["error_category"] as? String, "save_failed")
+    }
+
+    func testFirstEventFlagAndReturningLaunchPropertiesStayClosedSet() {
+        XCTAssertFalse(AnalyticsManager.hasCreatedFirstEvent)
+        AnalyticsManager.defaults.set(true, forKey: AnalyticsManager.firstEventCreatedKey)
+        XCTAssertTrue(AnalyticsManager.hasCreatedFirstEvent)
+
+        let props = AnalyticsManager.sanitized([
+            "launch_kind": "cold",
+            "is_returning": true,
+            "is_first": true,
+            "step": "home",
+            "feature": "calendar_tab",
+            "title": "Secret"
+        ])
+        XCTAssertEqual(props["launch_kind"] as? String, "cold")
+        XCTAssertEqual(props["is_returning"] as? Bool, true)
+        XCTAssertEqual(props["is_first"] as? Bool, true)
+        XCTAssertEqual(props["step"] as? String, "home")
+        XCTAssertEqual(props["feature"] as? String, "calendar_tab")
+        XCTAssertNil(props["title"])
     }
 }
 

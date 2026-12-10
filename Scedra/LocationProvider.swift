@@ -45,6 +45,16 @@ final class LocationProvider: NSObject, CLLocationManagerDelegate {
         return location
     }
 
+    /// A live fix only when she already allowed location — never shows the prompt.
+    func fixIfAlreadyAuthorized() async -> CLLocation? {
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways:
+            return await currentFix()
+        default:
+            return nil
+        }
+    }
+
     /// Last GPS pin we can use as an MKLocalSearch region. Does not request
     /// permission or wait for a fresh fix — nil is fine; the resolver has Home
     /// and a default region after this.

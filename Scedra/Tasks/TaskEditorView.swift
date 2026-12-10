@@ -72,6 +72,13 @@ struct TaskEditorView: View {
     @State private var overlapAlert = false
     @State private var isSaving = false
     @State private var isResolvingLocation = false
+    @State private var resolvedCaption: String?
+    @State private var resolvedDisplayLine: String?
+    @State private var locationNote: String?
+    @State private var placeOptions: [PlaceOption] = []
+    @State private var showsPlaceOptions = false
+    @State private var isLoadingPlaceOptions = false
+    @State private var resolveTask: Task<Void, Never>?
     @State private var placeResolver = PlaceResolver()
 
     private enum Field: Hashable {
@@ -142,6 +149,19 @@ struct TaskEditorView: View {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text("It overlaps another task or event. Nothing else will be moved. Pick a different time.")
+            }
+            .onAppear {
+                if draft.hasPinnedPlace {
+                    resolvedCaption = ScedraString("Saved pin")
+                } else {
+                    scheduleResolve()
+                }
+            }
+            .onChange(of: draft.title) { _, _ in
+                if !draft.hasPinnedPlace { scheduleResolve() }
+            }
+            .onDisappear {
+                resolveTask?.cancel()
             }
         }
     }
@@ -243,22 +263,247 @@ struct TaskEditorView: View {
 
     private var placeCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            labeledField("Location", text: $draft.location, field: .location, prompt: "Location (optional)")
-            if isResolvingLocation {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .tint(ScedraTheme.purple)
-                    Text("Finding nearby…")
-                }
-                .font(.caption)
-                .foregroundStyle(ScedraTheme.purple)
-            }
+            labeledField("Location", text: locationBinding, field: .location, prompt: "Location (optional)")
+            locationResolutionRow
             Toggle("Requires travel", isOn: $draft.requiresTravel)
                 .tint(ScedraTheme.purple)
                 .font(.body.weight(.medium))
                 .foregroundStyle(ScedraTheme.deepPurple)
         }
         .scedraCard()
+    }
+
+    @ViewBuilder
+    private var locationResolutionRow: some View {
+        if isResolvingLocation {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(ScedraTheme.purple)
+                Text(findingPlaceLabel)
+            }
+            .font(.caption)
+            .foregroundStyle(ScedraTheme.purple)
+        } else if draft.hasPinnedPlace {
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(resolvedDisplayLine ?? draft.location)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(ScedraTheme.deepPurple)
+                    Text(resolvedCaption ?? ScedraString("Nearby match"))
+                        .font(.caption)
+                        .foregroundStyle(ScedraTheme.purple)
+                }
+                if showsPlaceOptions {
+                    taskPlaceOptionList(excluding: resolvedDisplayLine ?? draft.location)
+                } else if !draft.location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(ScedraString("Not this one?")) {
+                        Task { await revealTaskPlaceOptions() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ScedraTheme.purple)
+                    .buttonStyle(.plain)
+                }
+            }
+        } else if showsPlaceOptions, !placeOptions.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(ScedraString("Which one did you mean?"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ScedraTheme.purple)
+                taskPlaceOptionList(excluding: nil)
+                Text(ScedraString("Not listed? Add a street or town to the location."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let locationNote {
+            Text(locationNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func taskPlaceOptionList(excluding displayLine: String?) -> some View {
+        let choices = placeOptions.filter { $0.place.displayLine != displayLine }
+        if isLoadingPlaceOptions {
+            ProgressView()
+                .tint(ScedraTheme.purple)
+        } else if choices.isEmpty {
+            Text(ScedraString("No other matches nearby — add a street or town to the location."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(choices) { option in
+                    Button {
+                        chooseTaskPlace(option)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(option.place.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ScedraTheme.deepPurple)
+                                if !option.place.address.isEmpty {
+                                    Text(option.place.address)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if let meters = option.meters {
+                                Text(
+                                    Measurement(value: meters, unit: UnitLength.meters).formatted(
+                                        .measurement(width: .abbreviated, usage: .road, numberFormatStyle: .number.precision(.fractionLength(0...1)))
+                                    )
+                                )
+                                .font(.caption)
+                                .foregroundStyle(ScedraTheme.purple)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if option.id != choices.last?.id {
+                        Divider()
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .background(ScedraTheme.blush, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func resetTaskPlaceOptions() {
+        placeOptions = []
+        showsPlaceOptions = false
+        isLoadingPlaceOptions = false
+    }
+
+    private func revealTaskPlaceOptions() async {
+        let query = TaskPlaceLookup.searchQuery(
+            title: draft.title,
+            location: draft.location,
+            notes: draft.notes
+        )
+        let shown = resolvedDisplayLine
+        showsPlaceOptions = true
+        guard !placeOptions.contains(where: { $0.place.displayLine != shown }) else { return }
+        isLoadingPlaceOptions = true
+        let fresh = await placeResolver.lookup(query, ignoringMemory: true)
+        guard TaskPlaceLookup.searchQuery(title: draft.title, location: draft.location, notes: draft.notes) == query else { return }
+        placeOptions = fresh.options.filter { $0.place.hasUsablePin }
+        isLoadingPlaceOptions = false
+        if !placeOptions.isEmpty {
+            AnalyticsManager.locationOptionsPresented(count: placeOptions.count)
+        }
+    }
+
+    private func chooseTaskPlace(_ option: PlaceOption) {
+        guard option.place.hasUsablePin else { return }
+        let query = TaskPlaceLookup.searchQuery(
+            title: draft.title,
+            location: draft.location,
+            notes: draft.notes
+        )
+        TaskPlaceLookup.apply(option.place, to: &draft)
+        resolvedDisplayLine = option.place.displayLine
+        resolvedCaption = ScedraString("Your pick")
+        if !query.isEmpty {
+            placeResolver.rememberChoice(option.place, for: query)
+        }
+        showsPlaceOptions = false
+        locationNote = nil
+        AnalyticsManager.locationOptionSelected()
+    }
+
+    private var findingPlaceLabel: String {
+        let query = TaskPlaceLookup.searchQuery(
+            title: draft.title,
+            location: draft.location,
+            notes: draft.notes
+        )
+        if PlaceResolver.placeAreaSplits(from: query).isEmpty {
+            return ScedraString("Finding nearby…")
+        }
+        return ScedraString("Finding in that area…")
+    }
+
+    private var locationBinding: Binding<String> {
+        Binding(
+            get: { draft.location },
+            set: { newValue in
+                let previous = draft.location.trimmingCharacters(in: .whitespacesAndNewlines)
+                draft.location = newValue
+                draft.clearResolvedPin()
+                resolvedCaption = nil
+                resolvedDisplayLine = nil
+                locationNote = nil
+                resetTaskPlaceOptions()
+                let next = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if previous.isEmpty, !next.isEmpty {
+                    draft.requiresTravel = true
+                }
+                scheduleResolve()
+            }
+        )
+    }
+
+    private func scheduleResolve() {
+        resolveTask?.cancel()
+        let query = TaskPlaceLookup.searchQuery(
+            title: draft.title,
+            location: draft.location,
+            notes: draft.notes
+        )
+        guard !query.isEmpty || PlaceMemory.shouldPreferMemory(title: draft.title, locationQuery: query) else {
+            isResolvingLocation = false
+            return
+        }
+        resolveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            await resolveDraftPlace()
+        }
+    }
+
+    private func resolveDraftPlace() async {
+        let query = TaskPlaceLookup.searchQuery(
+            title: draft.title,
+            location: draft.location,
+            notes: draft.notes
+        )
+        let lookingUp = !query.isEmpty
+            || PlaceMemory.shouldPreferMemory(title: draft.title, locationQuery: query)
+        if lookingUp { isResolvingLocation = true }
+        locationNote = nil
+        let updated = await TaskPlaceLookup.resolve(
+            draft,
+            savedPlace: { await placeResolver.resolvedSavedPlace(matching: $0) },
+            maps: { phrase in
+                let found = await placeResolver.lookup(phrase)
+                placeOptions = found.options.filter { $0.place.hasUsablePin }
+                return found.best
+            }
+        )
+        guard !Task.isCancelled else { return }
+        isResolvingLocation = false
+        if updated.hasPinnedPlace {
+            draft.locationLatitude = updated.locationLatitude
+            draft.locationLongitude = updated.locationLongitude
+            resolvedDisplayLine = updated.location
+            resolvedCaption = ScedraString("Nearby match")
+            showsPlaceOptions = false
+            locationNote = nil
+        } else if lookingUp {
+            showsPlaceOptions = !placeOptions.isEmpty
+            if showsPlaceOptions {
+                AnalyticsManager.locationOptionsPresented(count: placeOptions.count)
+            }
+            locationNote = PlaceResolver.searchPlan(for: query).prefersNamedArea
+                ? ScedraString("No match in that area — saving as entered")
+                : ScedraString("No nearby match — saving as entered")
+        }
     }
 
     private var overlapCard: some View {
@@ -406,18 +651,17 @@ struct TaskEditorView: View {
         isSaving = true
         Task { @MainActor in
             defer { isSaving = false; isResolvingLocation = false }
-            let query = next.location.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !query.isEmpty {
+            if let line = resolvedDisplayLine, next.hasPinnedPlace {
+                next.location = line
+                PlaceMemory.remember(
+                    title: next.title,
+                    location: line,
+                    latitude: next.locationLatitude,
+                    longitude: next.locationLongitude
+                )
+            } else if !next.hasPinnedPlace {
                 isResolvingLocation = true
-                if let place = await placeResolver.resolve(query) {
-                    next.location = place.displayLine
-                    PlaceMemory.remember(
-                        title: next.title,
-                        location: place.displayLine,
-                        latitude: place.latitude,
-                        longitude: place.longitude
-                    )
-                }
+                next = await TaskPlaceLookup.resolve(next, using: placeResolver)
                 isResolvingLocation = false
             }
             onSave(next)

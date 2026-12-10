@@ -47,7 +47,8 @@ enum LeaveToNavigateNotifier {
     static func requestAuthorization() async {
         registerCategory()
         let center = UNUserNotificationCenter.current()
-        _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        AnalyticsManager.permissionResult(access: "notifications", granted: granted)
     }
 
     static func reschedule(
@@ -344,9 +345,10 @@ enum LeaveToNavigatePlanner {
             let pin = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
             if CLLocationCoordinate2DIsValid(pin) { return pin }
         }
-        let query = [item.placeLabel, item.title]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
+        // Only the place she wrote. Searching the title ("Lunch with Sam") is
+        // how a leave-now banner navigated to a random business.
+        let query = item.placeLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !query.isEmpty else { return nil }
         if let saved = await resolver.resolvedSavedPlace(matching: query),
            let latitude = saved.latitude,
            let longitude = saved.longitude {

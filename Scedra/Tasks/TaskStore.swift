@@ -63,6 +63,8 @@ final class TaskRepository {
     private(set) var tasks: [ScedraTask]
     /// Fired after `placeAndSave` persists. Onboarding observes this only.
     var placedTaskHandler: (() -> Void)?
+    private var placeRetryTask: Task<Void, Never>?
+    private var isResolvingPlaces = false
 
     init(store: any TaskStore = UserDefaultsTaskStore()) {
         self.store = store
@@ -149,6 +151,7 @@ final class TaskRepository {
             working[index] = next
         } else {
             working.append(next)
+            AnalyticsManager.taskCreated()
         }
 
         if next.isCompleted {
@@ -224,8 +227,10 @@ final class TaskRepository {
     }
 
     func delete(_ task: ScedraTask) {
+        let existed = tasks.contains { $0.id == task.id }
         tasks.removeAll { $0.id == task.id }
         persist()
+        if existed { AnalyticsManager.taskDeleted() }
     }
 
     /// The EventKit event for this task is gone (Calendar UI or Apple Calendar).
@@ -287,7 +292,9 @@ final class TaskRepository {
 
     func setCompleted(_ task: ScedraTask, isCompleted: Bool, at now: Date = Date()) {
         guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
+        let wasCompleted = tasks[index].isCompleted
         tasks[index].setCompleted(isCompleted, at: now)
+        if isCompleted, !wasCompleted { AnalyticsManager.taskCompleted() }
         persist()
         _ = reconcile(now: now)
     }
@@ -305,6 +312,69 @@ final class TaskRepository {
     func reload() {
         tasks = store.load()
         _ = reconcile()
+    }
+
+    /// Debounced so Tasks / Today / scene-active do not start a second Maps pile-on
+    /// next to calendar drive retry. Only unresolved task pins; no MKDirections.
+    func scheduleUnresolvedPlaceRetry(
+        writer: (any TaskCalendarWriter)? = nil,
+        resolver: PlaceResolver = PlaceResolver()
+    ) {
+        placeRetryTask?.cancel()
+        placeRetryTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await resolveUnresolvedPlaces(writer: writer, resolver: resolver)
+        }
+    }
+
+    func resolveUnresolvedPlaces(
+        writer: (any TaskCalendarWriter)? = nil,
+        resolver: PlaceResolver = PlaceResolver()
+    ) async {
+        await resolveUnresolvedPlaces(writer: writer) { task in
+            await TaskPlaceLookup.resolve(task, using: resolver)
+        }
+    }
+
+    func resolveUnresolvedPlaces(
+        writer: (any TaskCalendarWriter)? = nil,
+        resolve: (ScedraTask) async -> ScedraTask
+    ) async {
+        guard !isResolvingPlaces else { return }
+        let pending = tasks.filter(TaskPlaceLookup.needsRetry)
+        guard !pending.isEmpty else { return }
+        isResolvingPlaces = true
+        defer { isResolvingPlaces = false }
+
+        var changed = false
+        for task in pending.prefix(8) {
+            let updated = await resolve(task)
+            guard updated.hasPinnedPlace || updated.location != task.location else { continue }
+            guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { continue }
+            tasks[index] = updated
+            changed = true
+            if let writer, updated.isPlaced,
+               let start = updated.scheduledStart,
+               let end = updated.scheduledEnd {
+                do {
+                    let identifier = try await writer.upsertTaskEvent(
+                        existingIdentifier: updated.calendarEventIdentifier,
+                        title: updated.title,
+                        start: start,
+                        end: end,
+                        location: updated.location,
+                        notes: updated.notes
+                    )
+                    if let idx = tasks.firstIndex(where: { $0.id == updated.id }) {
+                        tasks[idx].calendarEventIdentifier = identifier
+                    }
+                } catch {
+                    // Local pin still stands if EventKit misses.
+                }
+            }
+        }
+        if changed { persist() }
     }
 
     /// Auto-completes elapsed placements and drops completed rows after the 24h window.

@@ -53,8 +53,10 @@ struct RootView: View {
     @State private var tasks = TaskRepository()
     @State private var onboarding = OnboardingGuide()
     @State private var tab: RootTab = .capture
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(ScedraThemeStore.key) private var themeID = ScedraThemeID.lavender.rawValue
     @AppStorage(PlaceResolver.homeAddressKey) private var homeAddress = ""
+    @AppStorage(AnalyticsManager.choiceKey) private var analyticsChoice = ""
 
     var body: some View {
         TabView(selection: $tab) {
@@ -80,7 +82,13 @@ struct RootView: View {
         .environment(onboarding)
         .preferredColorScheme((ScedraThemeID(rawValue: themeID) ?? .lavender).preferredColorScheme)
         .sheet(isPresented: Binding(
-            get: { onboarding.showsWelcome },
+            get: { analyticsChoice.isEmpty && AnalyticsManager.needsPrompt },
+            set: { if !$0 { AnalyticsManager.declineIfUndecided() } }
+        )) {
+            AnalyticsConsentView()
+        }
+        .sheet(isPresented: Binding(
+            get: { onboarding.showsWelcome && !AnalyticsManager.needsPrompt },
             set: { if !$0 { onboarding.acknowledgeWelcome() } }
         )) {
             OnboardingWelcomeView {
@@ -99,6 +107,23 @@ struct RootView: View {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             onboarding.syncHome(isSet: !trimmed.isEmpty)
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                AnalyticsManager.appOpened(kind: "warm")
+                tasks.scheduleUnresolvedPlaceRetry(writer: calendar)
+            }
+        }
+        .onChange(of: tab) { _, newTab in
+            switch newTab {
+            case .calendar:
+                AnalyticsManager.featureUsed("calendar_tab")
+            case .tasks:
+                AnalyticsManager.featureUsed("tasks_tab")
+                tasks.scheduleUnresolvedPlaceRetry(writer: calendar)
+            case .capture:
+                tasks.scheduleUnresolvedPlaceRetry(writer: calendar)
+            }
+        }
         .task {
             calendar.deletedEventIDsHandler = { ids in
                 tasks.removeMatchingCalendarEvents(ids)
@@ -112,14 +137,23 @@ struct RootView: View {
             tasks.placedTaskHandler = {
                 onboarding.markTaskDone()
             }
+            // Analytics + seed before optional notification prompts so welcome /
+            // consent are not blocked behind system dialogs.
+            AnalyticsManager.startIfAllowed()
+            AnalyticsManager.appOpened(kind: "cold")
             await calendar.requestAccessAndLoad()
-            await HomeGapNotifier.requestAuthorization()
-            await LeaveToNavigateNotifier.requestAuthorization()
             onboarding.seedIfNeeded(
                 homeIsSet: PlaceResolver.isHomeAddressSet,
                 hasScedraCreatedEvent: calendar.hasScedraCreatedEvent(),
                 hasTasks: !tasks.tasks.isEmpty
             )
+            // Defer leave/home-gap notification auth until after first paint /
+            // consent path — avoids stacking system sheets on cold launch.
+            Task {
+                await HomeGapNotifier.requestAuthorization()
+                await LeaveToNavigateNotifier.requestAuthorization()
+            }
+            tasks.scheduleUnresolvedPlaceRetry(writer: calendar)
             #if DEBUG
             if DriveChainDemo.isRequested {
                 let day = await DriveChainDemo.seed(using: calendar)
@@ -209,6 +243,9 @@ struct ContentView: View {
                         .padding(.horizontal, 20)
                         .padding(.top, 8)
                         .padding(.bottom, 28)
+                    }
+                    .refreshable {
+                        await calendar.resync(day: Date())
                     }
                     .onChange(of: walkthrough) { _, phase in
                         scrollEventCoach(proxy: proxy, phase: phase)
@@ -684,11 +721,18 @@ struct ContentView: View {
             captureError = emptyPrompt
             return
         }
+        AnalyticsManager.schedulingStarted(method: mode.rawValue)
+        let parseStarted = Date()
+        AnalyticsManager.aiStarted(kind: "schedule_parse")
         let parsed = EventExtractor.drafts(from: text)
+        let parseMs = Int(Date().timeIntervalSince(parseStarted) * 1000)
         guard !parsed.isEmpty else {
+            AnalyticsManager.aiFailed(kind: "schedule_parse", category: "unreadable", durationMs: parseMs)
+            AnalyticsManager.schedulingFailed(category: "unreadable")
             captureError = ScedraString("Couldn’t read an appointment.")
             return
         }
+        AnalyticsManager.aiCompleted(kind: "schedule_parse", durationMs: parseMs)
         captureError = nil
         let imageURL: URL? = {
             guard mode == .photo, let photoImage else { return nil }
@@ -816,15 +860,26 @@ struct ContentView: View {
 
         guard generation == photoReadGeneration, !Task.isCancelled else { return }
         photoImage = image
+        let readStarted = Date()
+        AnalyticsManager.aiStarted(kind: "photo_text")
         do {
             let text = try await PhotoTextRecognizer.recognizeText(in: image)
             guard generation == photoReadGeneration, !Task.isCancelled else { return }
             sourceText = text
             captureError = nil
+            AnalyticsManager.aiCompleted(
+                kind: "photo_text",
+                durationMs: Int(Date().timeIntervalSince(readStarted) * 1000)
+            )
         } catch is CancellationError {
             return
         } catch {
             guard generation == photoReadGeneration, !Task.isCancelled else { return }
+            AnalyticsManager.aiFailed(
+                kind: "photo_text",
+                category: "unreadable",
+                durationMs: Int(Date().timeIntervalSince(readStarted) * 1000)
+            )
             let next = PhotoCapturePolicy.sessionAfterFailedRead(
                 photoSession,
                 message: error.localizedDescription,

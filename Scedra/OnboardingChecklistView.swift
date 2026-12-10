@@ -32,8 +32,8 @@ struct OnboardingChecklistView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .animation(.easeInOut(duration: 0.28), value: guide.progress)
-        .animation(.easeInOut(duration: 0.28), value: guide.showsYoureSet)
+        .animation(.easeInOut(duration: 0.18), value: guide.progress)
+        .animation(.easeInOut(duration: 0.18), value: guide.showsYoureSet)
         .scedraCard()
         .accessibilityElement(children: .contain)
         .accessibilityLabel(ScedraString("Get set up"))

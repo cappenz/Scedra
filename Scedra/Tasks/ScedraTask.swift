@@ -24,7 +24,10 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
     /// When it was checked off or auto-completed.
     var completedAt: Date?
     var location: String
-    /// Travel legs use the existing `TravelEstimator` / `PlaceResolver` later — not a second Maps stack.
+    /// Map pin for `TravelEstimator`. Nil until PlaceResolver sticks a match.
+    var locationLatitude: Double?
+    var locationLongitude: Double?
+    /// Travel legs use the existing `TravelEstimator` / `PlaceResolver` — not a second Maps stack.
     var requiresTravel: Bool
     var allowedOverlaps: Set<TaskOverlapKind>
     var category: String
@@ -46,6 +49,8 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
         isCompleted: Bool = false,
         completedAt: Date? = nil,
         location: String = "",
+        locationLatitude: Double? = nil,
+        locationLongitude: Double? = nil,
         requiresTravel: Bool = false,
         allowedOverlaps: Set<TaskOverlapKind> = [],
         category: String = "",
@@ -64,6 +69,8 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
         self.isCompleted = isCompleted
         self.completedAt = completedAt
         self.location = location
+        self.locationLatitude = locationLatitude
+        self.locationLongitude = locationLongitude
         self.requiresTravel = requiresTravel
         self.allowedOverlaps = allowedOverlaps
         self.category = category
@@ -77,7 +84,8 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, notes, estimatedDurationMinutes, deadline, isCompleted
-        case completedAt, location, requiresTravel, allowedOverlaps, category, importance
+        case completedAt, location, locationLatitude, locationLongitude
+        case requiresTravel, allowedOverlaps, category, importance
         case scheduledStart, scheduledEnd, calendarEventIdentifier, createdAt, updatedAt
     }
 
@@ -91,6 +99,8 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
         isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
         completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
         location = try c.decodeIfPresent(String.self, forKey: .location) ?? ""
+        locationLatitude = try c.decodeIfPresent(Double.self, forKey: .locationLatitude)
+        locationLongitude = try c.decodeIfPresent(Double.self, forKey: .locationLongitude)
         requiresTravel = try c.decodeIfPresent(Bool.self, forKey: .requiresTravel) ?? false
         allowedOverlaps = try c.decodeIfPresent(Set<TaskOverlapKind>.self, forKey: .allowedOverlaps) ?? []
         category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
@@ -112,6 +122,8 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
         try c.encode(isCompleted, forKey: .isCompleted)
         try c.encodeIfPresent(completedAt, forKey: .completedAt)
         try c.encode(location, forKey: .location)
+        try c.encodeIfPresent(locationLatitude, forKey: .locationLatitude)
+        try c.encodeIfPresent(locationLongitude, forKey: .locationLongitude)
         try c.encode(requiresTravel, forKey: .requiresTravel)
         try c.encode(allowedOverlaps, forKey: .allowedOverlaps)
         try c.encode(category, forKey: .category)
@@ -135,6 +147,29 @@ struct ScedraTask: Identifiable, Equatable, Codable, Sendable {
 
     var isPlaced: Bool {
         scheduledStart != nil && scheduledEnd != nil
+    }
+
+    /// A usable Maps pin so drive/walk estimates do not have to guess from the label.
+    var hasPinnedPlace: Bool {
+        locationLatitude != nil && locationLongitude != nil
+    }
+
+    mutating func applyResolvedPlace(_ place: ResolvedPlace) {
+        location = place.displayLine
+        locationLatitude = place.latitude
+        locationLongitude = place.longitude
+    }
+
+    mutating func applyRememberedPlace(_ place: RememberedPlace) {
+        let line = place.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !line.isEmpty { location = line }
+        locationLatitude = place.latitude
+        locationLongitude = place.longitude
+    }
+
+    mutating func clearResolvedPin() {
+        locationLatitude = nil
+        locationLongitude = nil
     }
 
     var scheduledDuration: TimeInterval {

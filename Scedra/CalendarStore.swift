@@ -1,6 +1,7 @@
 import CoreLocation
 import EventKit
 import Foundation
+import os
 
 struct TodayItem: Identifiable, Equatable {
     let id: String
@@ -46,6 +47,11 @@ struct TodayItem: Identifiable, Equatable {
         }
         let fromNotes = savedInfo.placeFromNotes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return fromNotes.isEmpty ? nil : fromNotes
+    }
+
+    /// A pin or a real location/address — never the appointment title.
+    var hasRealPlace: Bool {
+        navigationCoordinate != nil || placeLabel != nil
     }
 
     /// Official appointment window from notes when the calendar block was travel-padded.
@@ -282,6 +288,8 @@ enum CalendarStoreError: LocalizedError {
     case missingDateOrTime
     case saveFailed(String)
     case deleteFailed(String)
+    /// The appointment is already on the calendar. Retry must update that event.
+    case travelBlocksFailed(savedID: String)
 
     var errorDescription: String? {
         switch self {
@@ -295,8 +303,15 @@ enum CalendarStoreError: LocalizedError {
             return message
         case .deleteFailed(let message):
             return message
+        case .travelBlocksFailed:
+            return ScedraString("The appointment is saved, but the drive blocks didn’t save.")
         }
     }
+}
+
+enum CalendarSaveStep: Sendable {
+    case savingEvent
+    case savingTravel
 }
 
 /// EventKit is not thread-safe. Access prompts and `save(..., commit: true)` must
@@ -324,6 +339,15 @@ final class CalendarStore: TaskCalendarWriter {
     private var retainedEvents: [String: EKEvent] = [:]
     /// Coalesces Maps + notification reschedule after Today / store-changed reloads.
     private var homeGapNotifyTask: Task<Void, Never>?
+    /// First appear starts drive reconcile immediately and is never cancelled
+    /// by the 1.5s debounce (loadToday + loadSelectedDay used to reset it).
+    private var driveKickoffTask: Task<Void, Never>?
+    private var hasKickedOffDrives = false
+    /// EventKit store-changed must not start another Maps pass while we write
+    /// siblings — that delete/rewrite loop is the timeline blink.
+    private var isApplyingDriveChain = false
+    private var driveReconcileTail: Task<Void, Never>?
+    private var queuedReconcileDays: Set<Date> = []
     private var appActiveObserver: (any NSObjectProtocol)?
     /// Calendar UI / Apple Calendar deletions of a task EventKit event.
     var deletedEventIDsHandler: (([String]) -> Void)?
@@ -331,6 +355,10 @@ final class CalendarStore: TaskCalendarWriter {
     var storeChangedHandler: (() -> Void)?
     /// Fired after Confirm's EventKit save commits. Onboarding observes this only.
     var savedAppointmentHandler: (() -> Void)?
+    /// Confirm's drive pass queries the store many times. One refresh after the
+    /// commit is enough; repeating it is what froze the main thread.
+    private var holdSourceRefresh = false
+    private static let confirmLog = Logger(subsystem: "appenz.Scedra", category: "confirm")
 
     private struct ForgottenAppointment: Equatable {
         var title: String
@@ -357,17 +385,40 @@ final class CalendarStore: TaskCalendarWriter {
         listenForAppActive()
         loadToday()
         loadSelectedDay()
+        let granted = access == .full || access == .writeOnly
+        let label: String
+        switch access {
+        case .full: label = "full"
+        case .writeOnly: label = "write_only"
+        case .denied: label = "denied"
+        case .unknown: label = "unknown"
+        }
+        AnalyticsManager.calendarPermission(access: label, granted: granted)
     }
 
     func loadToday() {
+        reloadTodayEvents()
+        refreshHomeGapNotifications()
+    }
+
+    /// EventKit's source refresh is synchronous and stalls the main thread.
+    /// Confirm holds it across the drive-chain queries that follow the one
+    /// refresh after the appointment commit.
+    private func refreshSourcesForQuery() {
+        guard !holdSourceRefresh else { return }
+        store.refreshSourcesIfNecessary()
+    }
+
+    /// EventKit fetch only. Drive writes call this so the timeline can blink
+    /// the new Drive to / Drive home blocks without starting another Maps pass.
+    private func reloadTodayEvents() {
         switch access {
         case .full:
-            store.refreshSourcesIfNecessary()
+            refreshSourcesForQuery()
             let calendar = Calendar.current
             let start = calendar.startOfDay(for: Date())
             guard let end = calendar.date(byAdding: .day, value: 1, to: start) else {
                 today = recentlySavedToday
-                refreshHomeGapNotifications()
                 return
             }
             let predicate = store.predicateForEvents(
@@ -388,21 +439,41 @@ final class CalendarStore: TaskCalendarWriter {
         default:
             today = []
         }
-        refreshHomeGapNotifications()
     }
 
     /// Rebuild local home-gap reminders and retry missing pins / drive minutes.
-    /// 1.5s debounce coalesces Today appear, Calendar appear, selected-day
-    /// changes, store updates, and becoming active so Maps is not blasted.
+    /// First call starts drive reconcile immediately. Later Today appear,
+    /// Calendar appear, selected-day changes, store updates, and becoming
+    /// active debounce 1.5s — they must not cancel the in-flight first pass.
     func refreshHomeGapNotifications() {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return
         }
+        if isApplyingDriveChain { return }
+        kickOffDrivesIfNeeded()
+        // Store-changed / loadToday must not start a second Maps pass while
+        // the first kickoff is still running — that is how GEOError -3
+        // landed and then deleted a just-written sibling.
+        guard hasKickedOffDrives, driveKickoffTask == nil else { return }
         homeGapNotifyTask?.cancel()
         homeGapNotifyTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(
+                nanoseconds: DriveRefreshScheduler.delayNanoseconds(hasKickedOffDrives: true)
+            )
             guard let self, !Task.isCancelled else { return }
             await HomeGapNotificationPlanner.refresh(using: self)
+        }
+    }
+
+    /// First paint must not wait 1.5s. Subsequent loadToday/loadSelectedDay
+    /// pairs only debounce; they never cancel this task.
+    private func kickOffDrivesIfNeeded() {
+        guard !hasKickedOffDrives else { return }
+        hasKickedOffDrives = true
+        driveKickoffTask = Task { [weak self] in
+            guard let self else { return }
+            await HomeGapNotificationPlanner.refreshDrives(using: self)
+            self.driveKickoffTask = nil
         }
     }
 
@@ -461,7 +532,7 @@ final class CalendarStore: TaskCalendarWriter {
         guard let end = calendar.date(byAdding: .day, value: 1, to: start) else { return [] }
         switch access {
         case .full:
-            store.refreshSourcesIfNecessary()
+            refreshSourcesForQuery()
             let predicate = store.predicateForEvents(
                 withStart: start,
                 end: end,
@@ -503,7 +574,7 @@ final class CalendarStore: TaskCalendarWriter {
             }
         }
         if access == .full {
-            store.refreshSourcesIfNecessary()
+            refreshSourcesForQuery()
             let predicate = store.predicateForEvents(
                 withStart: start,
                 end: end,
@@ -536,7 +607,7 @@ final class CalendarStore: TaskCalendarWriter {
     /// Overlapping timed events already on Apple Calendar. Never used to move those events.
     func conflicts(overlapping start: Date, end: Date, excluding identifier: String? = nil) -> [CalendarConflict] {
         guard access == .full, end > start else { return [] }
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         let predicate = store.predicateForEvents(
             withStart: start,
             end: end,
@@ -565,10 +636,26 @@ final class CalendarStore: TaskCalendarWriter {
             }
     }
 
-    /// Writes a real EKEvent to Apple Calendar (`commit: true`), then refreshes Today.
-    /// `travel` is whatever estimate the Review screen already had in hand — nil when it
-    /// wasn't ready, because Confirm never waits on it.
-    func save(_ draft: DraftEvent, travel: TravelEstimate? = nil) async throws {
+    /// Writes the appointment, then the day's drive blocks, before returning.
+    /// EventKit stays on the main actor. Maps waits suspend, so the spinner can
+    /// keep moving. `routeTravel` is false only when she explicitly saved with
+    /// no travel time — this pass then does not ask Maps for a drive.
+    ///
+    /// `replacing` updates that event instead of creating another one.
+    @discardableResult
+    func save(
+        _ draft: DraftEvent,
+        travel: TravelEstimate? = nil,
+        replacing existingID: String? = nil,
+        routeTravel: Bool = true,
+        drivePlan: DriveTimePlan? = nil,
+        onProgress: ((CalendarSaveStep) -> Void)? = nil
+    ) async throws -> String {
+        let clock = ContinuousClock()
+        let started = clock.now
+        var eventSavedAt: ContinuousClock.Instant?
+        onProgress?(.savingEvent)
+        await Task.yield()
         // A displayed 10:16–11:16 window is a date and a time. Extractor flags
         // must not refuse Confirm when the card is already showing a clock.
         guard let draft = CalendarSaveGate.readyToSave(draft) else {
@@ -582,14 +669,24 @@ final class CalendarStore: TaskCalendarWriter {
         }
         let calendar = try calendarForSaving()
 
-        let event = EKEvent(eventStore: store)
-        event.calendar = calendar
+        let event: EKEvent
+        let trimmedExisting = existingID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedExisting.isEmpty,
+           let existing = store.event(withIdentifier: trimmedExisting) ?? retainedEvents[trimmedExisting] {
+            event = existing
+        } else {
+            event = EKEvent(eventStore: store)
+            event.calendar = calendar
+        }
         event.title = draft.calendarTitle
         let place = draft.locationToSave
-        // Appointment times only. Never write inbound/outbound siblings here —
-        // `reconcileDrives` owns the day's Drive to / Drive home / Drive to B from A chain.
-        let placement = DriveTimePlacement.resolved()
-        if placement == .partOfEvent,
+        let travelRequested = routeTravel && (travel?.minutes ?? 0) > 0
+        // A plan from the preview already has the padded times. Callers that
+        // don't pass one still pad here, then rebuild the day below.
+        if let drivePlan, travelRequested {
+            event.startDate = drivePlan.appointmentStart
+            event.endDate = drivePlan.appointmentEnd
+        } else if DriveTimePlacement.resolved() == .partOfEvent,
            let travel, travel.minutes > 0,
            !HomeGapLogic.looksLikeHome(place) {
             var inbound = travel
@@ -634,7 +731,7 @@ final class CalendarStore: TaskCalendarWriter {
         }
 
         lastSavedCalendar = calendar
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         let identifier = event.eventIdentifier
         let fetched = identifier.flatMap { store.event(withIdentifier: $0) }
         guard CalendarPersistCheck.accepted(
@@ -659,25 +756,109 @@ final class CalendarStore: TaskCalendarWriter {
             latitude: draft.locationLatitude,
             longitude: draft.locationLongitude
         )
-        reloadTodayAfterSave(committed)
-        loadSelectedDay()
-        var seeded = DriveChainEstimates()
-        if let travel, travel.minutes > 0 {
-            seeded.fromHome[savedID] = travel.minutes
-        }
-        if let back = travel?.routedReturnMinutes, back > 0 {
-            seeded.toHome[savedID] = back
-        }
-        // Appointment first, then the same day-level chain Calendar refresh uses.
-        await reconcileDrives(on: committed.startDate, seeded: seeded)
-        if !Calendar.current.isDate(committed.startDate, inSameDayAs: committed.endDate) {
-            await reconcileDrives(on: committed.endDate, seeded: seeded)
-        }
-        if TodayWindow.contains(start: committed.startDate, end: committed.endDate) {
-            loadToday()
-        }
-        loadSelectedDay()
+        rememberSaved(committed)
         savedAppointmentHandler?()
+        eventSavedAt = clock.now
+        let travelMode = travel?.mode.rawValue ?? "drive"
+        // Analytics must not sit on the save. The queue write happens later.
+        Task { @MainActor in
+            AnalyticsManager.eventCreated(travelRequested: travelRequested)
+            if travelRequested {
+                AnalyticsManager.driveTimeAdded(mode: travelMode)
+            }
+        }
+        var driveMs = 0
+        if travelRequested, let drivePlan {
+            onProgress?(.savingTravel)
+            await Task.yield()
+            let driveStarted = clock.now
+            do {
+                try writePlannedDrives(drivePlan, appointmentID: savedID, calendar: calendar)
+            } catch {
+                throw CalendarStoreError.travelBlocksFailed(savedID: savedID)
+            }
+            driveMs = milliseconds(from: driveStarted, to: clock.now)
+        } else if routeTravel {
+            onProgress?(.savingTravel)
+            await Task.yield()
+            let driveStarted = clock.now
+            var seeded = DriveChainEstimates()
+            if let travel, travel.minutes > 0 {
+                seeded.fromHome[savedID] = travel.minutes
+            }
+            if let back = travel?.routedReturnMinutes, back > 0 {
+                seeded.toHome[savedID] = back
+            }
+            let driveStart = committed.startDate ?? draft.arrivalTarget
+            let driveEnd = committed.endDate ?? draft.end
+            holdSourceRefresh = true
+            let startOK = await reconcileDrives(
+                on: driveStart,
+                seeded: seeded,
+                allowLiveMaps: true,
+                quickPass: false
+            )
+            var endOK = true
+            if !Calendar.current.isDate(driveStart, inSameDayAs: driveEnd) {
+                endOK = await reconcileDrives(
+                    on: driveEnd,
+                    seeded: seeded,
+                    allowLiveMaps: true,
+                    quickPass: false
+                )
+            }
+            holdSourceRefresh = false
+            driveMs = milliseconds(from: driveStarted, to: clock.now)
+            guard startOK && endOK else {
+                throw CalendarStoreError.travelBlocksFailed(savedID: savedID)
+            }
+        }
+        let refreshStarted = clock.now
+        reloadVisibleDays()
+        let refreshMs = milliseconds(from: refreshStarted, to: clock.now)
+        let appointmentMs = eventSavedAt.map { milliseconds(from: started, to: $0) } ?? 0
+        lastConfirmTimings = ConfirmTimings(
+            appointmentWriteMs: appointmentMs,
+            driveWriteMs: driveMs,
+            refreshAfterWriteMs: refreshMs
+        )
+        Self.confirmLog.debug("appointment \(appointmentMs) ms, drives \(driveMs) ms, refresh \(refreshMs) ms")
+        return savedID
+    }
+
+    /// Writes the drive blocks already planned from the preview route.
+    /// Does not look the place up again or rebuild the rest of the day.
+    private func writePlannedDrives(
+        _ plan: DriveTimePlan,
+        appointmentID: String,
+        calendar: EKCalendar
+    ) throws {
+        for identifier in [plan.removeDriveEventIdentifier, plan.removeReturnDriveEventIdentifier].compactMap({ $0 }) {
+            try? deleteLinkedEvent(identifier: identifier)
+            DriveEventLinkStore.remove(driveID: identifier)
+        }
+        for drive in [plan.driveEvent, plan.returnDriveEvent].compactMap({ $0 }) {
+            let existing = drive.existingIdentifier
+                ?? DriveEventLinkStore.identifier(for: appointmentID, leg: drive.leg)
+            let notes = DriveTimeLogic.driveNotes(forAppointment: appointmentID, leg: drive.leg)
+            let (savedID, _) = try upsertLinkedEvent(
+                existingIdentifier: existing,
+                title: drive.title,
+                start: drive.start,
+                end: drive.end,
+                location: drive.location,
+                notes: notes,
+                calendar: calendar
+            )
+            DriveEventLinkStore.save(savedID, for: appointmentID, leg: drive.leg)
+        }
+    }
+
+    var lastConfirmTimings = ConfirmTimings()
+
+    private func milliseconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Int {
+        let parts = start.duration(to: end).components
+        return Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
     }
 
     /// True when this device already has an appointment Scedra wrote (`Added by Scedra`).
@@ -770,7 +951,7 @@ final class CalendarStore: TaskCalendarWriter {
         }
 
         lastSavedCalendar = event.calendar ?? lastSavedCalendar
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         let identifier = event.eventIdentifier
         let fetched = identifier.flatMap { store.event(withIdentifier: $0) }
         guard CalendarPersistCheck.accepted(
@@ -815,7 +996,7 @@ final class CalendarStore: TaskCalendarWriter {
         guard access == .full || access == .writeOnly else {
             throw CalendarStoreError.noAccess
         }
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         guard let event = eventMatching(item) else {
             throw CalendarStoreError.saveFailed(
                 ScedraString("Couldn’t find “\(item.title)” in Calendar. It may already be gone.")
@@ -852,7 +1033,7 @@ final class CalendarStore: TaskCalendarWriter {
         }
 
         lastSavedCalendar = event.calendar ?? lastSavedCalendar
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         let identifier = event.eventIdentifier
         let fetched = identifier.flatMap { store.event(withIdentifier: $0) }
         guard CalendarPersistCheck.accepted(
@@ -881,6 +1062,7 @@ final class CalendarStore: TaskCalendarWriter {
             await reconcileDrives(on: committed.endDate)
         }
         loadSelectedDay()
+        AnalyticsManager.eventEdited()
     }
 
     /// Removes only the EventKit event Scedra created for a task.
@@ -892,7 +1074,7 @@ final class CalendarStore: TaskCalendarWriter {
         guard access == .full || access == .writeOnly else {
             throw CalendarStoreError.noAccess
         }
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         guard let event = eventForTaskIdentifier(identifier) else {
             forgottenIDs.insert(identifier)
             today.removeAll { $0.id == identifier }
@@ -910,7 +1092,7 @@ final class CalendarStore: TaskCalendarWriter {
         try? removeLinkedDriveEvent(for: item, eventID: identifier)
         forget(item, eventID: identifier)
         notifyDeletedEventIDs([identifier])
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         loadToday()
         loadSelectedDay()
     }
@@ -984,7 +1166,7 @@ final class CalendarStore: TaskCalendarWriter {
         guard access == .full || access == .writeOnly else {
             throw CalendarStoreError.noAccess
         }
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         guard let event = eventMatching(item) else {
             if access != .full {
                 throw CalendarStoreError.deleteFailed(
@@ -1009,8 +1191,9 @@ final class CalendarStore: TaskCalendarWriter {
         let eventID = stableID(for: event)
         try? removeLinkedDriveEvent(for: item, eventID: eventID)
         forget(item, eventID: eventID)
+        AnalyticsManager.eventDeleted()
         notifyDeletedEventIDs([item.id, eventID])
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         loadToday()
         loadSelectedDay()
         let day = item.start
@@ -1075,30 +1258,90 @@ final class CalendarStore: TaskCalendarWriter {
     }
 
     /// Same day-level chain Calendar refresh uses after Confirm / edits / delete.
-    func reconcileDrives(on day: Date, seeded: DriveChainEstimates = DriveChainEstimates()) async {
-        await CalendarTravelBackfill.reconcileDriveChain(
-            items: dayItemsForDriveChain(on: day),
-            using: self,
-            seeded: seeded
-        )
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            await LeaveToNavigatePlanner.refresh(using: self)
+    /// Passes run one at a time: two passes awaiting Maps for the same day each
+    /// wrote their own copy of a leg before either could see the other's.
+    @discardableResult
+    func reconcileDrives(
+        on day: Date,
+        seeded: DriveChainEstimates = DriveChainEstimates(),
+        freshMaps: Bool = false,
+        allowLiveMaps: Bool = true,
+        quickPass: Bool = false
+    ) async -> Bool {
+        let dayStart = Calendar.current.startOfDay(for: day)
+        if !freshMaps, seeded == DriveChainEstimates(), queuedReconcileDays.contains(dayStart), let tail = driveReconcileTail {
+            // That queued pass has not started yet, so it will read today's state.
+            await tail.value
+            return true
         }
+        queuedReconcileDays.insert(dayStart)
+        let previous = driveReconcileTail
+        let task = Task { @MainActor [weak self] () -> Bool in
+            await previous?.value
+            guard let self else { return false }
+            self.queuedReconcileDays.remove(dayStart)
+            let wrote = await CalendarTravelBackfill.reconcileDriveChain(
+                items: self.dayItemsForDriveChain(on: dayStart),
+                using: self,
+                seeded: seeded,
+                day: dayStart,
+                freshMaps: freshMaps,
+                allowLiveMaps: allowLiveMaps,
+                quickPass: quickPass
+            )
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                if quickPass {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await LeaveToNavigatePlanner.refresh(using: self)
+                    }
+                } else {
+                    await Task.yield()
+                    await LeaveToNavigatePlanner.refresh(using: self)
+                }
+            }
+            return wrote
+        }
+        driveReconcileTail = Task { @MainActor in
+            _ = await task.value
+        }
+        return await task.value
     }
 
-    /// Appointments plus every Scedra drive sibling EventKit or memory still holds.
+    /// Pull-to-refresh: re-read Apple Calendar, then rebuild that day's drives
+    /// with fresh Maps minutes and retry pins that failed before.
+    func resync(day: Date) async {
+        guard access == .full || access == .writeOnly else { return }
+        refreshSourcesForQuery()
+        presentDriveSiblings()
+        await reconcileDrives(on: day, freshMaps: true)
+        presentDriveSiblings()
+    }
+
+    /// Yesterday through tomorrow, so a pass can tell its own drives from a
+    /// neighbouring day's (overnight events, recurring occurrences).
     func dayItemsForDriveChain(on day: Date) -> [TodayItem] {
-        occupancyItems(from: Calendar.current.startOfDay(for: day), dayCount: 1)
+        let dayStart = Calendar.current.startOfDay(for: day)
+        let previous = Calendar.current.date(byAdding: .day, value: -1, to: dayStart) ?? dayStart
+        return occupancyItems(from: previous, dayCount: 3)
             + driveSiblings(on: day)
     }
 
-    func applyDriveChain(_ plan: DriveChainPlan, calendar: EKCalendar?, covering day: Date? = nil) throws {
+    func applyDriveChain(
+        _ plan: DriveChainPlan,
+        calendar: EKCalendar?,
+        covering day: Date? = nil,
+        owned: Set<String>? = nil
+    ) throws {
+        isApplyingDriveChain = true
+        defer { isApplyingDriveChain = false }
         let sweepDay = day ?? plan.legs.first?.start ?? plan.legs.first?.end
         let removing = Set(
             plan.removeIdentifiers
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
         )
+        var mutated = !removing.isEmpty
         // Never wipe the day's drives first. A throttled Maps pass must leave
         // the last good "Drive to B from A" on the calendar.
         for identifier in removing {
@@ -1114,7 +1357,7 @@ final class CalendarStore: TaskCalendarWriter {
                 linkedAppointmentID: leg.toID ?? leg.fromID,
                 leg: leg.driveLeg
             )
-            let savedID = try upsertLinkedEvent(
+            let (savedID, wrote) = try upsertLinkedEvent(
                 existingIdentifier: leg.existingIdentifier,
                 title: leg.title,
                 start: leg.start,
@@ -1123,6 +1366,7 @@ final class CalendarStore: TaskCalendarWriter {
                 notes: notes,
                 calendar: calendar
             )
+            if wrote { mutated = true }
             kept.insert(savedID)
             if let existing = leg.existingIdentifier {
                 kept.insert(existing)
@@ -1136,52 +1380,69 @@ final class CalendarStore: TaskCalendarWriter {
             }
         }
         if let sweepDay {
-            removeStaleDriveSiblings(
+            if removeStaleDriveSiblings(
                 on: sweepDay,
                 keeping: kept,
                 removing: removing,
-                writtenKeys: Set(plan.legs.map(\.chainKey))
-            )
+                writtenKeys: Set(plan.legs.map(\.chainKey)),
+                owned: owned
+            ) {
+                mutated = true
+            }
+        }
+        if mutated {
+            presentDriveSiblings()
         }
     }
 
+    private func presentDriveSiblings() {
+        reloadTodayEvents()
+        selectedDayEvents = events(on: selectedDay)
+    }
+
+    @discardableResult
     private func removeStaleDriveSiblings(
         on day: Date,
         keeping kept: Set<String>,
         removing: Set<String>,
-        writtenKeys: Set<String>
-    ) {
-        store.refreshSourcesIfNecessary()
+        writtenKeys: Set<String>,
+        owned: Set<String>? = nil
+    ) -> Bool {
+        var removed = false
+        // Same key is not enough: a recurring event's next occurrence or an
+        // overnight neighbour shares it, and belongs to another day's pass.
+        func mayReplace(_ id: String) -> Bool { owned?.contains(id) ?? true }
+        refreshSourcesForQuery()
         for event in scedraDriveEKEvents(on: day) {
             let id = stableID(for: event)
             if kept.contains(id) { continue }
             if removing.contains(id) {
                 removeDriveEKEvent(event)
+                removed = true
                 continue
             }
             let key = DriveTimeLogic.chainKey(fromNotes: event.notes)
-            if let key, writtenKeys.contains(key) {
+            if let key, writtenKeys.contains(key), mayReplace(id) {
                 removeDriveEKEvent(event)
+                removed = true
                 continue
             }
-            if key == nil {
-                removeDriveEKEvent(event)
-            }
+            // Nil Key: / GEOError -3 / empty plan must not wipe a last-good sibling.
         }
         for sibling in driveSiblings(on: day) where !kept.contains(sibling.id) {
             if removing.contains(sibling.id) {
                 removeDriveSibling(sibling)
+                removed = true
                 continue
             }
             let key = DriveTimeLogic.chainKey(fromNotes: sibling.notes)
-            if let key, writtenKeys.contains(key) {
+            if let key, writtenKeys.contains(key), mayReplace(sibling.id) {
                 removeDriveSibling(sibling)
+                removed = true
                 continue
             }
-            if key == nil {
-                removeDriveSibling(sibling)
-            }
         }
+        return removed
     }
 
     private func scedraDriveEKEvents(on day: Date) -> [EKEvent] {
@@ -1235,7 +1496,7 @@ final class CalendarStore: TaskCalendarWriter {
 
     private func eventMatchingDriveWindow(_ item: TodayItem) -> EKEvent? {
         guard access == .full else { return nil }
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         let predicate = store.predicateForEvents(
             withStart: item.start.addingTimeInterval(-120),
             end: item.end.addingTimeInterval(120),
@@ -1258,6 +1519,8 @@ final class CalendarStore: TaskCalendarWriter {
         appointmentID: String,
         calendar: EKCalendar?
     ) throws {
+        // Only delete when the plan named a replacement-or-skip. Nil minutes
+        // leave removeDriveEventIdentifier nil, so a good sibling stays.
         if let remove = plan.removeDriveEventIdentifier {
             try? deleteLinkedEvent(identifier: remove)
             DriveEventLinkStore.remove(for: appointmentID, leg: .inbound)
@@ -1275,7 +1538,7 @@ final class CalendarStore: TaskCalendarWriter {
                 location: drive.location,
                 notes: DriveTimeLogic.driveNotes(forAppointment: appointmentID, leg: .inbound),
                 calendar: calendar
-            )
+            ).id
             DriveEventLinkStore.save(savedID, for: appointmentID, leg: .inbound)
         }
         if let back = plan.returnDriveEvent {
@@ -1287,7 +1550,7 @@ final class CalendarStore: TaskCalendarWriter {
                 location: back.location,
                 notes: DriveTimeLogic.driveNotes(forAppointment: appointmentID, leg: .onward),
                 calendar: calendar
-            )
+            ).id
             DriveEventLinkStore.save(savedID, for: appointmentID, leg: .onward)
         }
     }
@@ -1393,7 +1656,7 @@ final class CalendarStore: TaskCalendarWriter {
         location: String,
         notes: String,
         calendar: EKCalendar?
-    ) throws -> String {
+    ) throws -> (id: String, wrote: Bool) {
         let event: EKEvent
         if let existingIdentifier, !existingIdentifier.isEmpty,
            let existing = eventForTaskIdentifier(existingIdentifier) {
@@ -1408,7 +1671,7 @@ final class CalendarStore: TaskCalendarWriter {
                 let id = stableID(for: existing)
                 retainedEvents[id] = existing
                 forgottenIDs.remove(id)
-                return id
+                return (id, false)
             }
         } else {
             event = EKEvent(eventStore: store)
@@ -1431,7 +1694,7 @@ final class CalendarStore: TaskCalendarWriter {
         let item = todayItem(from: committed)
         recentlySavedToday.removeAll { $0.id == item.id || sameAppointment($0, item) }
         recentlySavedToday.append(item)
-        return savedID
+        return (savedID, true)
     }
 
     private func deleteLinkedEvent(identifier: String) throws {
@@ -1454,7 +1717,7 @@ final class CalendarStore: TaskCalendarWriter {
     private func eventMatchingDriveNotes(_ identifier: String) -> EKEvent? {
         let id = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, access == .full else { return nil }
-        store.refreshSourcesIfNecessary()
+        refreshSourcesForQuery()
         let start = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date()
         let end = Calendar.current.date(byAdding: .day, value: 400, to: Date()) ?? Date()
         let predicate = store.predicateForEvents(
@@ -1568,10 +1831,22 @@ final class CalendarStore: TaskCalendarWriter {
     /// Reloads EventKit, then keeps the just-saved event visible on Today / the
     /// Calendar tab even when the store query is briefly stale or write-only.
     private func reloadTodayAfterSave(_ event: EKEvent) {
+        rememberSaved(event)
+        loadToday()
+    }
+
+    private func rememberSaved(_ event: EKEvent) {
         let item = todayItem(from: event)
         recentlySavedToday.removeAll { $0.id == item.id || sameAppointment($0, item) }
         recentlySavedToday.append(item)
-        loadToday()
+    }
+
+    /// One Today refresh and one selected-day refresh. `loadToday` plus
+    /// `loadSelectedDay` each start their own home-gap pass.
+    private func reloadVisibleDays() {
+        reloadTodayEvents()
+        selectedDayEvents = events(on: selectedDay)
+        refreshHomeGapNotifications()
     }
 
     private func mergeRecentlySavedToday() {
@@ -1732,8 +2007,9 @@ final class CalendarStore: TaskCalendarWriter {
         ) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                self.loadToday()
-                self.loadSelectedDay()
+                if self.isApplyingDriveChain { return }
+                self.reloadTodayEvents()
+                self.selectedDayEvents = self.events(on: self.selectedDay)
                 self.storeChangedHandler?()
             }
         }

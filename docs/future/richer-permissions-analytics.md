@@ -1,6 +1,6 @@
 # Proposed: richer permissions / feature analytics
 
-**Status:** proposed — not implemented  
+**Status:** partially implemented — notifications wired; other permissions still proposed  
 **See also:** [../analytics/events.md](../analytics/events.md), `AnalyticsManager.permissionResult`, `featureUsed`.
 
 ## Gap
@@ -13,8 +13,9 @@
 Production call sites today:
 
 - `calendar_permission_result` — wired from `CalendarStore.requestAccessAndLoad`.
-- `feature_used` — only `calendar_tab` / `tasks_tab` from `RootView`.
-- **`permissionResult` — no callers.**
+- `feature_used` — `calendar_tab` / `tasks_tab` from `RootView`.
+- `permissionResult(access: "notifications")` — `HomeGapNotifier` / `LeaveToNavigateNotifier.requestAuthorization`.
+- Still missing: location / microphone / speech / camera / photos callers.
 
 ## Intended outcome
 
